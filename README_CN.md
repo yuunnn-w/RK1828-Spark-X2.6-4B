@@ -1,7 +1,8 @@
 # RK1828 + Spark-X2.6-4B：单卡 64K+ 上下文的板端推理服务
 
 在 Rockchip **RK1828 M.2 算力卡**（5 GB 卡载内存、8 核 NPU）上跑讯飞 **Spark-X2.6-4B**，
-外面套一个自研的 **OpenAI 兼容 C++ 服务**，让本地 Agent、脚本、客户端像调 OpenAI 一样调用它。
+外面套一个自研的 C++ 服务，对外提供 **OpenAI Chat Completions、OpenAI Responses、Anthropic Messages**
+三种协议，让本地 Agent、脚本、客户端像调 OpenAI / Claude 一样调用它。
 
 整条路都在这台真机上跑通了：模型转换 → 卡内存核算 → 编译 → 常驻服务（开机自启 + 进程守护）→
 精度 / 复读 / 长上下文 / 压力测试。文中所有数字都来自 OrangePi5Max + RK1828（固件 1.2.0），
@@ -33,7 +34,8 @@ Rockchip RKNN3 1.2.0 的 `rkllm3-server` 对 `model_type=spark2_5` 的输出链�
 | Prefill 速度 | 647 tok/s（88 token）→ 788（4.3k）→ 685（14.8k）→ 约 460（38k） |
 | 精度（392 题留出集，贪心 + thinking） | 可判分 332 题，正确 **99 题 = 29.8 %**（这轮测于修复 system 送达之前，见 `docs/benchmarks.md` §2 / §6.2）；GRQ w4a16 与 bf16 原模型的 top-1 一致率 **96.16 %**，留出集 PPL 1.2451（bf16 是 1.2536） |
 | 复读 | 392 题里真实复读 **0 条**；48 组对抗性 prompt 里 2 组失控（都是 prompt 明确要求"重复这段话"）。三层熔断默认开启，误伤时可调 |
-| 工具调用 | 正常：`finish_reason=tool_calls`，`arguments` 能被 JSON 解析，不给 `tools` 时不会凭空造调用（官方 function-call 示例 8 题命中 4）。流式按 OpenAI 规范分片下发，`tool_choice=required` 生效 |
+| 工具调用 | 正常：`finish_reason=tool_calls`，`arguments` 能被 JSON 解析，不给 `tools` 时不会凭空造调用（官方 function-call 示例 8 题命中 4）。流式按 OpenAI 规范分片下发，`tool_choice=required` 生效；思考开着时也一样，工具调用从答案通道里解析，不会被误判成思考内容 |
+| 对外协议 | `/v1/chat/completions`、`/v1/completions`、`/v1/responses`、`/v1/messages`（Anthropic：流式事件、`tool_use`/`tool_result`、`thinking` 块、`count_tokens`）、`/v1/embeddings`、`/props`、`/tokenize`。思考默认拆到 `reasoning_content`（Anthropic 侧是 `thinking` 块），与 llama.cpp 的默认一致 |
 | 多轮 KV 复用 | 4 个槽位放在内存盘里。同一会话第二轮（1214 token）只 prefill **18 token**；槽位开、关两种配置下，贪心输出逐字节一致 |
 | 压力 / 兼容性 | 31 项套件失败 1 项（是模型行为，不是服务缺陷）；24 并发全部成功；120 条浸泡测试零错误 |
 | 温度 | 连续评测 + 压测期间卡 29–56 °C（被动散热），SoC 热区不超过 33 °C，没有热节流 |
@@ -125,8 +127,11 @@ KV_SLOTS=4 KV_SLOT_DIR=/run/rk1828-kv KV_SLOT_TMPFS_SIZE=11G
   （比如丢了 reasoning、或工具参数重新序列化后格式变了）会退回冷启动：结果仍然正确，只是慢。
   细节见 `docs/server.md` §3.2。
 - **`n>1` 直接拒绝**（返回 400，不会只回一条还不告诉你）。**已实现**：`/v1/responses`（流式+非流式）、
-  `/v1/embeddings`（词嵌入均值池化，近似嵌入）。**未实现**：`beam_search`、图片/音频输入、
-  `audio`/`modalities`、`rknn3_session_run_async` 重叠取样。
+  `/v1/messages`（Anthropic Messages：非流式、流式事件、`tool_use`/`tool_result`、`thinking` 块、
+  `count_tokens`）、`/v1/embeddings`（词嵌入均值池化，近似嵌入）、`/props`、`/tokenize` + `/detokenize`、
+  `/v1/chat/completions/input_tokens`。`logprobs` 只在非流式下给。
+  **未实现**：`beam_search`、图片/音频输入、`audio`/`modalities`、`rknn3_session_run_async` 重叠取样。
+  Anthropic 的 `image`/`document` 块和 Responses 的内置工具会降级成占位文本或不支持。
 - **上下文长度是转换时写死的**：运行时只会把过长的请求夹回模型编译值，不会变长。
 - 两个模型侧行为，不是服务缺陷但会影响体验：`thinking on` + 短预算时可能"只复述不作答"；
   选择题答错时可能输出重复字母（如 `AAAAA`）。

@@ -963,6 +963,7 @@ int Engine::cb_result(void* ud, RKLLMResult* result, LLMCallState state) {
   // stop 串：在整段输出里查找（不是只看末尾），命中就截断并立刻停止生成。
   size_t cut = std::string::npos;
   size_t max_stop = 0;
+  std::string hit_stop;
   for (size_t i = 0; i < e->m_req.stop_strings.size(); ++i) {
     const std::string& s = e->m_req.stop_strings[i];
     if (s.empty()) {
@@ -976,6 +977,7 @@ int Engine::cb_result(void* ud, RKLLMResult* result, LLMCallState state) {
     size_t pos = e->m_out.find(s, scan);
     if (pos != std::string::npos && (cut == std::string::npos || pos < cut)) {
       cut = pos;
+      hit_stop = s;
     }
   }
   if (cut != std::string::npos) {
@@ -983,6 +985,9 @@ int Engine::cb_result(void* ud, RKLLMResult* result, LLMCallState state) {
     e->m_stop_scan = cut;
     e->m_stop_hit = true;
     e->m_force_stop = true;  // 下一轮采样直接返回 EOS，不再继续生成
+    if (e->m_res) {
+      e->m_res->stop_string = hit_stop;
+    }
   }
 
   // 有 stop 串时把"|s|-1"个字符押后发送，跨越边界的 stop 才不会漏进正文

@@ -81,6 +81,13 @@ thinking off、effort low）。剩下 3 处只差同一个有意偏差：末轮�
 一处已知微小差异：历史 `tool_calls` 里**非字符串**参数值，官方渲染成 `["a", "b"]`（逗号后带空格），
 本服务端渲染成 `["a","b"]`（紧凑）。只影响 tokenization 的微小差异，未修。
 
+⚠️ 这份对拍用的是 `compose_spark()` 的 Python 镜像，**不能保证 C++ 源码里的常量与镜像一致**。
+2026-11-29 就出过这样的事：`server/cpp/app.cpp` 的 `TAG_THINK_OPEN/CLOSE` 被写成了
+`" thinking"` / `" response"` 两个普通单词，而这里的镜像一直是对的，所以 11 组对拍照样全过，
+错误只在真机上才暴露（现象与影响见 `docs/server.md` §4.4）。设备侧的兜底是
+`tools/protocol_check.py` 的 `reasoning split` 用例：它要求思考段与答案段都非空，
+并且两段里都不能出现思考标记。改这两个常量后必须重跑它。
+
 ## 6. 自己写客户端时的最小可用拼法
 
 如果你不想用 `/v1/chat/completions` 而要走 `/v1/completions`（本服务端支持，`prompt` 原样送入、不做 chat 包装），

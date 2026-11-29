@@ -9,8 +9,11 @@
   python3 protocol_check.py --compare base.json slot.json
 
 检查项：models 元数据、CORS 预检、chunked 请求体、流式 tool_calls 增量协议、
-content=null、tool_choice=required、stop 句中截断、未知 response_format=400、
-usage 尾块 choices=[]、/v1/responses（流式+非流式）、/v1/embeddings、多轮 KV 槽位续接。
+content=null、tool_choice=required、stop 句中截断、未知 response_format=400（含错误体形状）、
+usage 尾块 choices=[]、/v1/responses（流式+非流式）、/v1/completions 流式、/v1/embeddings、思考分离
+（reasoning_content 与 content 都不带思考标记）、Anthropic /v1/messages（非流式、
+tool_use + tool_result 回放、流式事件顺序、thinking 块）、token 计数
+（/v1/messages/count_tokens 与 /v1/chat/completions/input_tokens）、/props、多轮 KV 槽位续接。
 """
 import argparse
 import http.client
@@ -23,6 +26,7 @@ TOOL_OPEN = "<tool" + "_call>"
 TOOL_CLOSE = "</tool" + "_call>"
 TAG_ARGK = "<arg" + "_key>"
 TAG_ARGV = "<arg" + "_value>"
+THINK_OPEN = "<think" + ">"
 THINK_CLOSE = "</think" + ">"
 
 PASS = []
@@ -103,6 +107,35 @@ class Client(object):
                 out.append({"_raw": payload})
         r.close()
         return 200, out
+
+    def post_stream_events(self, path, body, timeout=900):
+        """返回 (status, [(event_name, data_json), ...])；Anthropic 的 SSE 用 event: 区分类型。"""
+        data = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(self.base + path, data=data, method="POST")
+        for k, v in self._headers().items():
+            req.add_header(k, v)
+        try:
+            r = urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            return e.code, []
+        events = []
+        pending = None
+        for raw in r:
+            line = raw.decode("utf-8", "replace").rstrip("\r\n")
+            if line.startswith("event:"):
+                pending = line[6:].strip()
+                continue
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            try:
+                obj = json.loads(payload)
+            except ValueError:
+                obj = {"_raw": payload}
+            events.append((pending or obj.get("type"), obj))
+            pending = None
+        r.close()
+        return 200, events
 
     def post_chunked(self, path, body, timeout=600):
         data = json.dumps(body).encode("utf-8")
@@ -370,10 +403,15 @@ def main():
     b["messages"].append({"role": "user", "content": "hi"})
     b["response_format"] = {"type": "yaml_mode"}
     st, body = c.post("/v1/chat/completions", b)
-    if st == 400:
-        ok("unknown response_format=400", "")
-    else:
+    if st != 400:
         bad("unknown response_format=400", "HTTP %s %s" % (st, body[:160]))
+    else:
+        try:
+            e = json.loads(body)["error"]
+            assert "message" in e and "type" in e and "param" in e, "error envelope keys=%r" % sorted(e)
+            ok("unknown response_format=400", "error keys=%s" % ",".join(sorted(e)))
+        except Exception as exc:
+            bad("unknown response_format=400", "bad error envelope: %s %s" % (exc, body[:160]))
 
     # 10) /v1/responses 非流式
     st, body = c.post("/v1/responses", {
@@ -407,7 +445,250 @@ def main():
     else:
         bad("responses stream", "HTTP %s types=%r" % (st, types[:8]))
 
-    # 12) 多轮 KV 槽位续接（同时记录输出用于 on/off 对拍）
+    # 12) 思考分离：reasoning_content 和 content 都要有，且都不能漏出思考标记
+    b = base_chat(thinking=True)
+    b["messages"].append({"role": "user", "content": "Explain TCP in one sentence."})
+    b["max_tokens"] = 900
+    st, body = c.post("/v1/chat/completions", b)
+    try:
+        d = json.loads(body)
+        msg = d["choices"][0]["message"]
+        r = msg.get("reasoning_content") or ""
+        t = msg.get("content") or ""
+        assert r, "no reasoning_content with thinking on"
+        assert t, "content is empty: the thinking channel was never closed"
+        for tag in (THINK_OPEN, THINK_CLOSE):
+            assert tag not in r and tag not in t, "think tag leaked into a channel: %r" % tag
+        ok("reasoning split", "reasoning=%d chars content=%d chars" % (len(r), len(t)))
+    except Exception as e:
+        bad("reasoning split", "%s %s" % (st, str(e)[:160]))
+
+    # 13) Anthropic /v1/messages 非流式
+    st, body = c.post("/v1/messages", {
+        "model": "Spark-X2.6-4B",
+        "max_tokens": 64,
+        "temperature": 0,
+        "thinking": {"type": "disabled"},
+        "system": "You are a careful assistant. Answer briefly.",
+        "messages": [{"role": "user", "content": "Reply with the single word: pong"}],
+    })
+    try:
+        d = json.loads(body)
+        assert d.get("type") == "message" and d.get("role") == "assistant", "not a message object"
+        kinds = [x.get("type") for x in (d.get("content") or [])]
+        assert "text" in kinds, "no text block: %r" % (kinds,)
+        assert d.get("stop_reason") in ("end_turn", "max_tokens", "stop_sequence"), d.get("stop_reason")
+        assert d["usage"]["input_tokens"] > 0 and d["usage"]["output_tokens"] > 0
+        ok("anthropic messages", "blocks=%r stop=%s" % (kinds, d["stop_reason"]))
+    except Exception as e:
+        bad("anthropic messages", "%s %s %s" % (st, e, body[:160]))
+
+    # 14) Anthropic tool_use（tool_choice=any）+ tool_result 回放
+    a_tools = [{
+        "name": "get_weather",
+        "description": "Get the current weather for a city",
+        "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+    }]
+    st, body = c.post("/v1/messages", {
+        "model": "Spark-X2.6-4B",
+        "max_tokens": 256,
+        "temperature": 0,
+        "thinking": {"type": "disabled"},
+        "tools": a_tools,
+        "tool_choice": {"type": "any"},
+        "messages": [{"role": "user", "content": "What is the weather in Shanghai right now?"}],
+    })
+    call_block = None
+    try:
+        d = json.loads(body)
+        use = [x for x in (d.get("content") or []) if x.get("type") == "tool_use"]
+        assert use, "no tool_use block: %r" % (d.get("content"),)
+        call_block = use[0]
+        assert call_block.get("name") == "get_weather", call_block.get("name")
+        assert isinstance(call_block.get("input"), dict) and call_block["input"], "input is not an object"
+        assert d.get("stop_reason") == "tool_use", d.get("stop_reason")
+        ok("anthropic tool_use", "name=%s input=%r" % (call_block["name"], call_block["input"]))
+    except Exception as e:
+        bad("anthropic tool_use", "%s %s %s" % (st, e, body[:160]))
+
+    if call_block:
+        st, body = c.post("/v1/messages", {
+            "model": "Spark-X2.6-4B",
+            "max_tokens": 64,
+            "temperature": 0,
+            "thinking": {"type": "disabled"},
+            "tools": a_tools,
+            "messages": [
+                {"role": "user", "content": "What is the weather in Shanghai right now?"},
+                {"role": "assistant", "content": [call_block]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_block["id"],
+                                              "content": "22C and clear"}]},
+            ],
+        })
+        try:
+            d = json.loads(body)
+            texts = [x.get("text", "") for x in (d.get("content") or []) if x.get("type") == "text"]
+            joined = " ".join(texts)
+            assert "22" in joined or "clear" in joined.lower(), "tool result not used: %r" % joined[:120]
+            ok("anthropic tool_result replay", "%r" % joined[:60])
+        except Exception as e:
+            bad("anthropic tool_result replay", "%s %s %s" % (st, e, body[:160]))
+    else:
+        bad("anthropic tool_result replay", "skipped: no tool_use block")
+
+    # 15) Anthropic 流式：事件顺序 + 工具调用走 content_block(tool_use) / input_json_delta
+    st, ev = c.post_stream_events("/v1/messages", {
+        "model": "Spark-X2.6-4B",
+        "max_tokens": 256,
+        "temperature": 0,
+        "thinking": {"type": "disabled"},
+        "tools": a_tools,
+        "tool_choice": {"type": "any"},
+        "messages": [{"role": "user", "content": "What is the weather in Shanghai right now?"}],
+        "stream": True,
+    })
+    names = [e for e, _ in ev]
+    need = ["message_start", "content_block_start", "content_block_delta", "content_block_stop",
+            "message_delta", "message_stop"]
+    missing = [n for n in need if n not in names]
+    blocks = [d.get("content_block", {}) for _, d in ev if d.get("type") == "content_block_start"]
+    kinds = [b.get("type") for b in blocks]
+    deltas = [d.get("delta", {}) for _, d in ev if d.get("type") == "content_block_delta"]
+    mdelta = [d for _, d in ev if d.get("type") == "message_delta"]
+    if st != 200:
+        bad("anthropic stream", "HTTP %s" % st)
+    elif missing:
+        bad("anthropic stream", "missing events=%r got=%r" % (missing, names[:12]))
+    elif names[0] != "message_start" or names[-1] != "message_stop":
+        bad("anthropic stream", "first=%r last=%r" % (names[0], names[-1]))
+    elif "tool_use" not in kinds:
+        bad("anthropic stream", "no tool_use block started: %r" % (kinds,))
+    elif "input_json_delta" not in [d.get("type") for d in deltas]:
+        bad("anthropic stream", "no input_json_delta events")
+    elif not mdelta or mdelta[0].get("delta", {}).get("stop_reason") != "tool_use":
+        bad("anthropic stream", "message_delta=%r" % (mdelta[:1],))
+    else:
+        partial = "".join(d.get("partial_json", "") for d in deltas if d.get("type") == "input_json_delta")
+        try:
+            json.loads(partial or "{}")
+            ok("anthropic stream", "events=%d blocks=%r args=%s" % (len(names), kinds, partial[:60]))
+        except ValueError as e:
+            bad("anthropic stream", "input_json_delta is not valid JSON: %s %r" % (e, partial[:80]))
+
+    # 15b) Anthropic stop_sequences -> stop_reason=stop_sequence + stop_sequence 回显
+    st, body = c.post("/v1/messages", {
+        "model": "Spark-X2.6-4B", "max_tokens": 64, "temperature": 0,
+        "thinking": {"type": "disabled"}, "stop_sequences": ["."],
+        "messages": [{"role": "user", "content": "Say the words: one two three"}],
+    })
+    try:
+        d = json.loads(body)
+        assert d.get("stop_reason") == "stop_sequence", d.get("stop_reason")
+        assert d.get("stop_sequence") == ".", d.get("stop_sequence")
+        text = "".join(x.get("text", "") for x in (d.get("content") or []) if x.get("type") == "text")
+        assert "." not in text, "stop sequence leaked: %r" % text[:60]
+        ok("anthropic stop_sequences", "text=%r" % text[:40])
+    except Exception as e:
+        bad("anthropic stop_sequences", "%s %s %s" % (st, e, body[:160]))
+
+    # 15c) Anthropic 错误体形状（不是 OpenAI 的 error 对象）
+    st, body = c.post("/v1/messages", {"model": "Spark-X2.6-4B", "max_tokens": 16,
+                                       "messages": [{"role": "wizard", "content": "hi"}]})
+    try:
+        d = json.loads(body)
+        assert st == 400, "HTTP %s" % st
+        assert d.get("type") == "error" and d["error"].get("type") == "invalid_request_error", d
+        ok("anthropic error envelope", d["error"]["message"][:50])
+    except Exception as e:
+        bad("anthropic error envelope", "%s %s %s" % (st, e, body[:160]))
+
+    # 16) Anthropic thinking 块：思考必须独立成块、排在正文之前，且两块都不漏出思考标记。
+    #     模型有时会"只想不作答"（见 docs/server.md 4.3），那种情况允许没有 text 块。
+    st, body = c.post("/v1/messages", {
+        "model": "Spark-X2.6-4B",
+        "max_tokens": 900,
+        "temperature": 0,
+        "thinking": {"type": "enabled", "budget_tokens": 512},
+        "messages": [{"role": "user", "content": "Explain TCP in one sentence."}],
+    })
+    try:
+        d = json.loads(body)
+        blocks = d.get("content") or []
+        kinds = [x.get("type") for x in blocks]
+        assert "thinking" in kinds, "no thinking block: %r" % (kinds,)
+        think = [x for x in blocks if x.get("type") == "thinking"][0]
+        assert think.get("thinking"), "empty thinking block"
+        assert "signature" in think, "thinking block has no signature field"
+        assert d.get("stop_reason") in ("end_turn", "max_tokens", "tool_use"), d.get("stop_reason")
+        if "text" in kinds:
+            assert kinds.index("thinking") < kinds.index("text"), "thinking must come first: %r" % (kinds,)
+        for blk in blocks:
+            raw = (blk.get("thinking") or "") + (blk.get("text") or "")
+            assert THINK_OPEN not in raw and THINK_CLOSE not in raw, "think tag leaked into a block"
+        ok("anthropic thinking", "thinking=%d chars text=%s stop=%s"
+           % (len(think["thinking"]), "text" in kinds, d.get("stop_reason")))
+    except Exception as e:
+        bad("anthropic thinking", "%s %s %s" % (st, e, body[:160]))
+
+    # 17) token 计数：/v1/messages/count_tokens 与 /v1/chat/completions/input_tokens
+    count_msgs = [{"role": "user", "content": "Count these tokens carefully: the quick brown fox."}]
+    st, body = c.post("/v1/messages/count_tokens", {
+        "model": "Spark-X2.6-4B", "max_tokens": 32, "messages": count_msgs,
+    })
+    st2, body2 = c.post("/v1/chat/completions/input_tokens", {
+        "model": "Spark-X2.6-4B", "max_tokens": 32,
+        "chat_template_kwargs": {"thinking": False}, "messages": count_msgs,
+    })
+    try:
+        a = json.loads(body)["input_tokens"]
+        b2 = json.loads(body2)["input_tokens"]
+        assert a > 0 and b2 > 0, "zero token count"
+        ok("token counting", "anthropic=%d openai=%d" % (a, b2))
+    except Exception as e:
+        bad("token counting", "%s/%s %s %s" % (st, st2, e, (body + body2)[:160]))
+
+    # 18) /props 运行时参数
+    st, body = c.get("/props")
+    try:
+        d = json.loads(body)
+        assert d.get("model_alias"), "missing model_alias"
+        assert d.get("n_ctx", 0) > 0, "missing n_ctx"
+        assert d.get("default_generation_settings", {}).get("params"), "missing default_generation_settings"
+        ok("props", "n_ctx=%s slots=%s" % (d["n_ctx"], d.get("total_slots")))
+    except Exception as e:
+        bad("props", "%s %s %s" % (st, e, body[:160]))
+
+    # 19) /v1/completions 流式：必须是 text_completion 的 SSE 分片，不是整包 JSON
+    st, chunks = c.post_stream("/v1/completions", {
+        "model": "Spark-X2.6-4B", "prompt": "Once upon a time", "max_tokens": 24, "temperature": 0,
+        "stream": True, "stream_options": {"include_usage": True},
+    })
+    got_text, objs, fin, usage = "", set(), None, None
+    for ch in chunks:
+        if not isinstance(ch, dict):
+            continue
+        objs.add(ch.get("object"))
+        for pick in ch.get("choices") or []:
+            got_text += pick.get("text") or ""
+            if pick.get("finish_reason"):
+                fin = pick["finish_reason"]
+        if ch.get("usage"):
+            usage = ch["usage"]
+    if st != 200:
+        bad("completions stream", "HTTP %s" % st)
+    elif "text_completion" not in objs:
+        bad("completions stream", "chunks are not text_completion: %r" % sorted(map(str, objs)))
+    elif not got_text.strip():
+        bad("completions stream", "no text deltas")
+    elif fin not in ("stop", "length"):
+        bad("completions stream", "finish_reason=%r" % fin)
+    elif usage is None or usage.get("completion_tokens", 0) <= 0:
+        bad("completions stream", "missing usage tail: %r" % usage)
+    else:
+        ok("completions stream", "chars=%d finish=%s completion_tokens=%s"
+           % (len(got_text), fin, usage.get("completion_tokens")))
+
+    # 20) 多轮 KV 槽位续接（同时记录输出用于 on/off 对拍）
     turns = []
     prefix = []
     msgs = [{"role": "system", "content": LONG_SYS}, {"role": "user", "content": "My name is Ada. Remember it. Answer with OK only."}]

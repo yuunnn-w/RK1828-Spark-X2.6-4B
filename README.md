@@ -1,7 +1,8 @@
 # RK1828 + Spark-X2.6-4B: 64K+ context LLM serving on one Rockchip M.2 accelerator
 
 Run iFlytek **Spark-X2.6-4B** on a **Rockchip RK1828 M.2 AI card** (5 GB on-card memory, 8 NPU cores)
-and expose it through a self-built **OpenAI-compatible C++ server** that runs as a supervised service.
+and expose it through a self-built C++ serving stack that speaks **OpenAI Chat Completions, OpenAI
+Responses and Anthropic Messages**, running as a supervised service.
 
 The whole path was measured on real hardware (OrangePi5Max + RK1828, firmware 1.2.0):
 model conversion → on-card memory sizing → build → deployed service (boot start + health watchdog) →
@@ -35,7 +36,8 @@ service. Reproduction: [`docs/troubleshooting.md`](docs/troubleshooting.md), ite
 | Prefill | 647 tok/s (88 tokens) → 788 (4.3k) → 685 (14.8k) → ~460 (38k) |
 | Accuracy (392 held-out items, greedy + thinking) | 99 / 332 scoreable = **29.8 %** (measured before the system-prompt fix; see `docs/benchmarks.md` §2 / §6.2). GRQ w4a16 vs bf16 top-1 agreement **96.16 %**, held-out PPL 1.2451 vs 1.2536 |
 | Repetition | **0 genuine degeneration** in 392 items; 2 of 48 adversarial prompts run away (both literally ask for repetition) |
-| Tool calling | `finish_reason=tool_calls`, parseable `arguments`, no fabricated calls when `tools` is absent (4/8 on the official function-calling examples). Streaming deltas follow the OpenAI spec; `tool_choice=required` is enforced |
+| Tool calling | `finish_reason=tool_calls`, parseable `arguments`, no fabricated calls when `tools` is absent (4/8 on the official function-calling examples). Streaming deltas follow the OpenAI spec; `tool_choice=required` is enforced; works with thinking on (the tool call is parsed out of the answer channel) |
+| Protocols | `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages` (Anthropic, incl. streaming `content_block_*` events and `count_tokens`), `/v1/embeddings`, `/props`, `/tokenize`. Reasoning is separated into `message.reasoning_content` / Anthropic `thinking` blocks by default |
 | Multi-turn KV reuse | 4 slots kept in RAM. The second turn of a 1214-token conversation prefills **18 tokens** instead of 1214, with byte-identical greedy output versus slots off |
 | Stress / compatibility | 31-item suite: 1 failure (model behaviour, not a server defect); 24 concurrent requests all succeed; 120-request soak with zero errors |
 | Thermals | Card 29–56 °C under continuous eval + stress (passive cooling); SoC zones ≤ 33 °C; no throttling |
@@ -130,8 +132,12 @@ Three measured rules of thumb:
   verbatim. Any difference (dropped reasoning, re-serialized tool arguments) falls back to a cold start:
   still correct, just slower. See `docs/server.md` §3.2.
 - **`n>1` is rejected** (400, never silently one result). **Implemented**: `/v1/responses`
-  (streaming + non-streaming), `/v1/embeddings` (mean-pooled token embeddings, approximate).
+  (streaming + non-streaming), `/v1/messages` (Anthropic Messages: non-stream, streaming events,
+  `tool_use`/`tool_result` blocks, `thinking` blocks, `count_tokens`), `/v1/embeddings`
+  (mean-pooled token embeddings, approximate), `/props`, `/tokenize` + `/detokenize`,
+  `/v1/chat/completions/input_tokens`. `logprobs` is non-streaming only.
   **Not implemented**: `beam_search`, image/audio input, `audio`/`modalities`, async overlap sampling.
+  Anthropic `image`/`document` blocks and Responses built-in tools degrade to placeholder text.
 - Context length is fixed at conversion time; longer requests are clamped, not extended.
 - Two model-side behaviours, not server defects: with thinking on and a short budget the model may restate
   the task and stop; on some multiple-choice questions it may emit repeated letters (`AAAAA`).

@@ -12,8 +12,11 @@ const char* const SPK_SYS = "<|System|>\n";
 const char* const SPK_USER = "<|User|>";
 const char* const SPK_BOT = "<|Bot|>";
 
-const char* const TAG_THINK_OPEN = " thinking";
-const char* const TAG_THINK_CLOSE = " response";
+// 这两行必须与模型自带 tokenizer.chat_template 里的标记逐字一致（官方模板：开思考写 <think>，
+// 关思考写 </think>）。用会被 Markdown/HTML 当成标签吞掉的写法编辑它，容易把它们变成
+// " thinking" / " response" 这样的普通单词，而编译器不会报任何错。
+const char* const TAG_THINK_OPEN = "<think>";
+const char* const TAG_THINK_CLOSE = "</think>";
 const char* const TAG_TOOL_OPEN = "<tool_call>";
 const char* const TAG_TOOL_CLOSE = "</tool_call>";
 const char* const TAG_ARGK_OPEN = "<arg_key>";
@@ -21,7 +24,11 @@ const char* const TAG_ARGK_CLOSE = "</arg_key>";
 const char* const TAG_ARGV_OPEN = "<arg_value>";
 const char* const TAG_ARGV_CLOSE = "</arg_value>";
 
-const char* const g_fingerprint = "fp_rk1828_spark_20261126";
+const char* const g_fingerprint = "fp_rk1828_spark_20261129";
+
+// 发版号只在这一处定义：Server 头、/props、/v1/models 的 meta 都读它。
+// 提示词模板变化时 g_fingerprint 的日期也要一起改，客户端靠它区分两套 prompt。
+const char* const SPARK_SERVER_VERSION = "1.2.0";
 
 AppConfig g_cfg;
 Engine g_engine;

@@ -76,6 +76,7 @@ struct GenResult {
   double prefill_ms = 0.0;
   double decode_ms = 0.0;
   std::string finish_reason;   // stop | length | tool_calls | error
+  std::string stop_string;     // 命中的 stop 串（Anthropic 的 stop_sequence 要回真实值）
   int  veto_hits = 0;
   int  loop_hits = 0;      // 文本级长块复读检测命中次数
   bool degeneration_guard = false;  // 触发了复读熔断并强行收尾

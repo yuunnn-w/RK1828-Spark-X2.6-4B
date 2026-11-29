@@ -7,6 +7,7 @@
 #include <cctype>
 #include <sstream>
 
+#include "anthropic.h"
 #include "openai.h"
 #include "prompt.h"
 #include "sse.h"
@@ -16,15 +17,16 @@ static void err_json(ResponseWriter& w, int status, const std::string& msg, cons
   json e;
   e["error"]["message"] = msg;
   e["error"]["type"] = type;
-  if (!code.empty()) {
-    e["error"]["code"] = code;
-  }
+  e["error"]["param"] = nullptr;
+  e["error"]["code"] = code.empty() ? json(nullptr) : json(code);
   w.write_full(status, safe_dump(e), "application/json");
 }
 
-// 队列已满：直接 429，不进入排队
+// 队列是否已满（各协议用自己的错误体回答）
+static bool queue_full() { return g_waiting.load() >= g_max_queue; }
+
 static bool reject_if_queue_full(ResponseWriter& w) {
-  if (g_waiting.load() < g_max_queue) {
+  if (!queue_full()) {
     return false;
   }
   err_json(w, 429, "inference queue is full, retry later", "rate_limit_error", "");
@@ -47,19 +49,49 @@ static void apply_gen_params(const ChatParams& cp, GenRequest& gr) {
   gr.timeout_ms = g_cfg.request_timeout_sec * 1000;
 }
 
-// 用真实词表计数并夹紧生成预算；超窗时写 400 并返回 false
-static bool check_prompt_budget(const PromptParts& pp, ChatParams& cp, ResponseWriter& w) {
+// OpenAI logprobs 的 bytes 字段是 token 的原始字节序列
+static ordered_json bytes_json(const std::string& s) {
+  ordered_json a = ordered_json::array();
+  for (size_t i = 0; i < s.size(); ++i) {
+    a.push_back((unsigned char)s[i]);
+  }
+  return a;
+}
+
+// llama.cpp 风格的 timings：不改变 OpenAI 标准字段，客户端/压测工具可直接读取
+static json timings_json(const GenResult& r) {
+  json t;
+  t["prompt_n"] = r.prompt_tokens;
+  t["prompt_ms"] = r.prefill_ms;
+  t["prompt_per_token_ms"] = r.prompt_tokens > 0 ? r.prefill_ms / (double)r.prompt_tokens : 0.0;
+  t["prompt_per_second"] = r.prefill_ms > 0 ? (double)r.prompt_tokens * 1000.0 / r.prefill_ms : 0.0;
+  t["predicted_n"] = r.completion_tokens;
+  t["predicted_ms"] = r.decode_ms;
+  t["predicted_per_token_ms"] = r.completion_tokens > 0 ? r.decode_ms / (double)r.completion_tokens : 0.0;
+  t["predicted_per_second"] = r.decode_ms > 0 ? (double)r.completion_tokens * 1000.0 / r.decode_ms : 0.0;
+  return t;
+}
+
+// 送进 runtime 的完整文本（system/prefix/postfix 分开时也要算上）
+static std::string full_prompt_text(const PromptParts& pp) { return pp.system + pp.prefix + pp.text + pp.postfix; }
+
+// 用真实词表计数并夹紧生成预算；失败时填 msg/code，由调用方决定错误体形状
+static bool check_prompt_budget(const PromptParts& pp, ChatParams& cp, std::string& msg, std::string& code,
+                                long* out_tokens) {
+  std::string full = full_prompt_text(pp);
   std::vector<int32_t> ptoks;
-  int ntok = g_engine.encode_tokens(pp.text, ptoks);
+  int ntok = g_engine.encode_tokens(full, ptoks);
+  if (out_tokens) {
+    *out_tokens = ntok;
+  }
   int max_ctx = g_engine.model_max_ctx();
   if (max_ctx <= 0 || ntok <= 0) {
     return true;
   }
   if (ntok >= max_ctx - 8) {
-    err_json(w, 400,
-             "prompt is " + std::to_string(ntok) + " tokens, exceeding the loaded context window (" +
-                 std::to_string(max_ctx) + " tokens)",
-             "invalid_request_error", "context_length_exceeded");
+    msg = "prompt is " + std::to_string(ntok) + " tokens, exceeding the loaded context window (" +
+          std::to_string(max_ctx) + " tokens)";
+    code = "context_length_exceeded";
     return false;
   }
   if (cp.max_new > 0 && (long)ntok + cp.max_new > (long)max_ctx - 8) {
@@ -68,6 +100,89 @@ static bool check_prompt_budget(const PromptParts& pp, ChatParams& cp, ResponseW
       cp.max_new = 1;
     }
   }
+  return true;
+}
+
+// 一份已经校验、组装好的 chat 请求；三套协议（OpenAI/Responses/Anthropic）共用
+struct PreparedChat {
+  ChatParams cp;
+  PromptParts pp;
+  GenRequest gr;
+  std::string id;
+  bool streaming = false;
+  bool split_reason = false;
+  long prompt_tokens = 0;
+};
+
+// force_split：Anthropic 必须把思考段单独成块，与 reasoning_format 配置无关
+static bool prepare_chat(const json& body, bool force_split, PreparedChat& pc, int& status, std::string& msg,
+                         std::string& code) {
+  status = 400;
+  code.clear();
+  if (!body.is_object()) {
+    msg = "request body must be a JSON object";
+    return false;
+  }
+  if (!body.contains("messages") || !body["messages"].is_array() || body["messages"].empty()) {
+    msg = "'messages' must be a non-empty array";
+    return false;
+  }
+  pc.cp = parse_params(body);
+  if (pc.cp.err) {
+    msg = pc.cp.err_msg;
+    return false;
+  }
+  if (body.contains("n") && body["n"].is_number() && body["n"].get<int>() > 1) {
+    msg = "n>1 is not supported by this server (single NPU session per request); use n=1";
+    return false;
+  }
+
+  // tool_choice=none 时不要把工具定义塞进 system，否则模型仍会尝试调用
+  json tools_arg = (pc.cp.use_tools && body.contains("tools") && body["tools"].is_array())
+                       ? body["tools"]
+                       : json::array();
+  bool inject_effort = (pc.cp.inject_effort >= 0) ? (pc.cp.inject_effort == 1) : g_cfg.thinking_effort_inject;
+  pc.pp = compose_spark(body["messages"], pc.cp.thinking, g_cfg.system_prompt, tools_arg, pc.cp.effort,
+                        inject_effort, g_cfg.system_in_prompt, pc.cp.forced_tool, pc.cp.require_tool,
+                        pc.cp.single_tool);
+  if (!pc.pp.ok) {
+    msg = pc.pp.err;
+    return false;
+  }
+  if (!check_prompt_budget(pc.pp, pc.cp, msg, code, &pc.prompt_tokens)) {
+    return false;
+  }
+
+  GenRequest& gr = pc.gr;
+  apply_gen_params(pc.cp, gr);
+  gr.system_prompt = pc.pp.system;
+  gr.prompt_prefix = pc.pp.prefix;
+  gr.prompt_postfix = pc.pp.postfix;
+  gr.text = pc.pp.text;
+  gr.role = (pc.pp.last_role == "tool") ? "tool" : "user";
+  gr.use_tools = pc.cp.use_tools;
+  gr.tools_json = pc.cp.tools_json;
+  gr.relax_guard = pc.cp.use_tools;
+  gr.want_logprobs = pc.cp.want_logprobs;
+  gr.top_logprobs = pc.cp.top_logprobs;
+  gr.logit_bias_ids = pc.cp.lb_ids;
+  gr.logit_bias_vals = pc.cp.lb_vals;
+  bool think_grammar_on = (pc.cp.thinking_grammar >= 0) ? (pc.cp.thinking_grammar == 1) : g_cfg.thinking_grammar;
+  if (build_runtime_grammar(body.contains("response_format") ? body["response_format"] : json(), pc.cp.use_grammar,
+                            pc.cp.thinking, pc.cp.forced_tool, pc.cp.require_tool, g_cfg.tool_grammar,
+                            think_grammar_on, gr.grammar_str, gr.grammar_type)) {
+    gr.use_grammar = true;
+  }
+
+  // reasoning_format：deepseek/auto = 拆到 reasoning_content；none = 留在 content
+  bool split = (g_cfg.reasoning_format == "deepseek");
+  if (body.contains("reasoning_format") && body["reasoning_format"].is_string()) {
+    std::string f = body["reasoning_format"].get<std::string>();
+    split = (f == "deepseek" || f == "auto");
+  }
+  pc.split_reason = (force_split || split) && pc.cp.thinking;
+  pc.streaming = pc.cp.stream;
+  pc.id = rand_id();
   return true;
 }
 
@@ -98,6 +213,16 @@ static json chat_usage(const GenResult& res, const SlotPlan& plan, long t0) {
     usage["degeneration_guard"] = 1;
   }
   return usage;
+}
+
+// /v1/completions 的 usage：这条路径不碰槽位，cached_tokens 只会是 0
+static json completions_usage(const GenResult& res) {
+  json u;
+  u["prompt_tokens"] = res.prompt_tokens;
+  u["completion_tokens"] = res.completion_tokens;
+  u["total_tokens"] = res.prompt_tokens + res.completion_tokens;
+  u["prompt_tokens_details"]["cached_tokens"] = res.reused_tokens;
+  return u;
 }
 
 static json responses_usage(const GenResult& res) {
@@ -150,61 +275,20 @@ static void do_chat(const HttpRequest& rq, ResponseWriter& w) {
     err_json(w, 400, std::string("invalid json: ") + e.what(), "invalid_request_error", "");
     return;
   }
-  if (!body.contains("messages") || !body["messages"].is_array() || body["messages"].empty()) {
-    err_json(w, 400, "'messages' must be a non-empty array", "invalid_request_error", "");
+  PreparedChat pc;
+  int status = 400;
+  std::string err_msg, err_code;
+  if (!prepare_chat(body, false, pc, status, err_msg, err_code)) {
+    err_json(w, status, err_msg, "invalid_request_error", err_code);
     return;
   }
-  ChatParams cp = parse_params(body);
-  if (cp.err) {
-    err_json(w, 400, cp.err_msg, "invalid_request_error", cp.err_code);
-    return;
-  }
-  json tools_arg = (body.contains("tools") && body["tools"].is_array()) ? body["tools"] : json::array();
-  bool inject_effort = (cp.inject_effort >= 0) ? (cp.inject_effort == 1) : g_cfg.thinking_effort_inject;
-  PromptParts pp = compose_spark(body["messages"], cp.thinking, g_cfg.system_prompt, tools_arg, cp.effort,
-                                 inject_effort, g_cfg.system_in_prompt, cp.forced_tool, cp.require_tool,
-                                 cp.single_tool);
-  if (!pp.ok) {
-    err_json(w, 400, pp.err, "invalid_request_error", "");
-    return;
-  }
-
-  if (body.contains("n") && body["n"].is_number() && body["n"].get<int>() > 1) {
-    err_json(w, 400,
-             "n>1 is not supported by this server (single NPU session per request); use n=1",
-             "invalid_request_error", "");
-    return;
-  }
-
-  // prompt 预算：用真实词表计数，超窗直接 400（不能靠字符数估）
-  if (!check_prompt_budget(pp, cp, w)) {
-    return;
-  }
-
-  GenRequest gr;
-  apply_gen_params(cp, gr);
-  gr.system_prompt = pp.system;
-  gr.prompt_prefix = pp.prefix;
-  gr.prompt_postfix = pp.postfix;
-  gr.text = pp.text;
-  gr.role = (pp.last_role == "tool") ? "tool" : "user";
-  gr.use_tools = cp.use_tools;
-  gr.tools_json = cp.tools_json;
-  gr.relax_guard = cp.use_tools;
-  gr.want_logprobs = cp.want_logprobs;
-  gr.top_logprobs = cp.top_logprobs;
-  gr.logit_bias_ids = cp.lb_ids;
-  gr.logit_bias_vals = cp.lb_vals;
-  bool think_grammar_on = (cp.thinking_grammar >= 0) ? (cp.thinking_grammar == 1) : g_cfg.thinking_grammar;
-  if (build_runtime_grammar(body.contains("response_format") ? body["response_format"] : json(), cp.use_grammar,
-                            cp.thinking, cp.forced_tool, cp.require_tool, g_cfg.tool_grammar, think_grammar_on,
-                            gr.grammar_str, gr.grammar_type)) {
-    gr.use_grammar = true;
-  }
-
-  std::string id = rand_id();
+  ChatParams& cp = pc.cp;
+  PromptParts& pp = pc.pp;
+  GenRequest& gr = pc.gr;
+  const std::string& id = pc.id;
+  bool streaming = pc.streaming;
+  bool split_reason = pc.split_reason;
   long rid = ++g_req_id;
-  bool streaming = cp.stream;
   bool json_mode = body.contains("response_format") &&
                    (body["response_format"].value("type", std::string("")) == "json_object" ||
                     body["response_format"].value("type", std::string("")) == "json_schema");
@@ -214,11 +298,7 @@ static void do_chat(const HttpRequest& rq, ResponseWriter& w) {
          body["response_format"].value("type", std::string("")).c_str());
   }
 
-  // 流式通道：思考分离只在 thinking 打开时生效
-  bool split_reason = (g_cfg.reasoning_format == "deepseek") && cp.thinking;
-  if (body.contains("reasoning_format") && body["reasoning_format"].is_string()) {
-    split_reason = (body["reasoning_format"].get<std::string>() == "deepseek") && cp.thinking;
-  }
+  // 流式通道：思考分离（split_reason）已在 prepare_chat 里按 reasoning_format/thinking 决定
 
   if (reject_if_queue_full(w)) {
     return;
@@ -251,10 +331,12 @@ static void do_chat(const HttpRequest& rq, ResponseWriter& w) {
       ordered_json e;
       e["error"]["message"] = "inference failed ret=" + std::to_string(ret);
       e["error"]["type"] = "server_error";
+      e["error"]["param"] = nullptr;
       e["error"]["code"] = 500;
       w.write_sse_data(safe_dump(e));
     } else {
-      csse.emit_final(finish, cp.include_usage ? &usage : NULL);
+      json timings = timings_json(res);
+      csse.emit_final(finish, cp.include_usage ? &usage : NULL, &timings);
     }
     w.write_sse_end();
     return;
@@ -324,16 +406,20 @@ static void do_chat(const HttpRequest& rq, ResponseWriter& w) {
     for (size_t i = 0; i < res.logprobs.size(); ++i) {
       ordered_json item;
       int tid = (i < res.gen_tokens.size()) ? res.gen_tokens[i] : -1;
-      item["token"] = tid >= 0 ? g_engine.token_piece(tid) : "";
-      item["token_id"] = tid;
+      std::string piece = tid >= 0 ? g_engine.token_piece(tid) : std::string();
+      item["id"] = tid;
+      item["token"] = piece;
+      item["bytes"] = bytes_json(piece);
       item["logprob"] = res.logprobs[i].empty() ? 0.0f : res.logprobs[i][0].logprob;
       if (res.logprobs[i].size() > 1) {
         ordered_json tl = ordered_json::array();
         for (size_t k = 0; k < res.logprobs[i].size(); ++k) {
           ordered_json t;
           int id2 = res.logprobs[i][k].token_id;
-          t["token"] = g_engine.token_piece(id2);
-          t["token_id"] = id2;
+          std::string piece2 = g_engine.token_piece(id2);
+          t["id"] = id2;
+          t["token"] = piece2;
+          t["bytes"] = bytes_json(piece2);
           t["logprob"] = res.logprobs[i][k].logprob;
           tl.push_back(t);
         }
@@ -347,6 +433,7 @@ static void do_chat(const HttpRequest& rq, ResponseWriter& w) {
   choice["finish_reason"] = finish;
   resp["choices"] = ordered_json::array({choice});
   resp["usage"] = usage;
+  resp["timings"] = timings_json(res);
   w.write_full(200, safe_dump(resp), "application/json");
 }
 
@@ -388,13 +475,51 @@ static void do_completions(const HttpRequest& rq, ResponseWriter& w) {
   gr.grammar_str = cp.grammar_str;
   gr.grammar_type = cp.grammar_type;
 
+  // chat/completions 走的是另一条链路：这里 prompt 原样送入，不做任何通道分离
+  std::string model = body.value("model", g_cfg.model_alias);
+  std::string cid = "cmpl-" + rand_hex(24);
+
   if (reject_if_queue_full(w)) {
     return;
   }
   GenResult res;
-  SlotPlan plan;
   int ret;
   long t0 = (long)getCurrentTimeUs();
+  if (cp.stream) {
+    if (!w.write_sse_start()) {
+      return;
+    }
+    CompletionSse csse(w, cid, model);
+    g_waiting++;
+    {
+      FifoGuard guard(g_engine_gate);
+      g_waiting--;
+      g_m.active++;
+      ret = g_engine.generate(gr, res, &csse);
+      g_m.active--;
+    }
+    bool ok = (ret == RKNN3_SUCCESS);
+    double e2e_ms = (double)((long)getCurrentTimeUs() - t0) / 1000.0;
+    g_m.record(e2e_ms, res.prompt_tokens, res.completion_tokens, ok, res.degeneration_guard, res.veto_hits, true,
+               false);
+    LOGF("REQ %s stream(cmpl) prompt=%ld completion=%ld finish=%s ret=%d", cid.c_str(), res.prompt_tokens,
+         res.completion_tokens, res.finish_reason.c_str(), ret);
+    if (!ok) {
+      ordered_json e;
+      e["error"]["message"] = "inference failed ret=" + std::to_string(ret);
+      e["error"]["type"] = "server_error";
+      e["error"]["param"] = nullptr;
+      e["error"]["code"] = 500;
+      w.write_sse_data(safe_dump(e));
+    } else {
+      json usage = completions_usage(res);
+      json timings = timings_json(res);
+      csse.emit_final(res.finish_reason, cp.include_usage ? &usage : NULL, &timings);
+    }
+    w.write_sse_end();
+    return;
+  }
+
   g_waiting++;
   {
     FifoGuard guard(g_engine_gate);
@@ -413,19 +538,19 @@ static void do_completions(const HttpRequest& rq, ResponseWriter& w) {
   std::string text = res.text;
   endswith_trim_special(text);
   ordered_json resp;
-  resp["id"] = "cmpl-" + std::to_string((long)time(NULL));
+  resp["id"] = cid;
   resp["object"] = "text_completion";
   resp["created"] = (long)time(NULL);
-  resp["model"] = g_cfg.model_alias;
+  resp["model"] = model;
   resp["system_fingerprint"] = g_fingerprint;
   ordered_json item;
   item["text"] = text;
   item["index"] = 0;
+  item["logprobs"] = nullptr;
   item["finish_reason"] = res.finish_reason;
   resp["choices"] = ordered_json::array({item});
-  resp["usage"] = {{"prompt_tokens", res.prompt_tokens},
-                   {"completion_tokens", res.completion_tokens},
-                   {"total_tokens", res.prompt_tokens + res.completion_tokens}};
+  resp["usage"] = completions_usage(res);
+  resp["timings"] = timings_json(res);
   w.write_full(200, safe_dump(resp), "application/json");
 }
 
@@ -444,6 +569,8 @@ static void do_models(ResponseWriter& w, const std::string& req_id) {
   item["capabilities"] = ordered_json{{"chat", true},
                                       {"completions", true},
                                       {"responses", true},
+                                      {"anthropic_messages", true},
+                                      {"tokenize", true},
                                       {"tools", true},
                                       {"tool_choice", true},
                                       {"response_format", true},
@@ -457,8 +584,9 @@ static void do_models(ResponseWriter& w, const std::string& req_id) {
       {"messages", "model", "stream", "stream_options", "max_tokens", "max_completion_tokens", "temperature", "top_p",
        "top_k", "stop", "seed", "frequency_penalty", "presence_penalty", "repeat_penalty", "logprobs", "top_logprobs",
        "logit_bias", "tools", "tool_choice", "parallel_tool_calls", "response_format", "reasoning_effort", "thinking",
-       "chat_template_kwargs", "n"});
+       "chat_template_kwargs"});
   ordered_json meta;
+  meta["server_version"] = SPARK_SERVER_VERSION;
   meta["model_type"] = g_engine.model_type();
   meta["max_context_len"] = g_engine.model_max_ctx();
   meta["vocab_size"] = g_engine.vocab_size();
@@ -765,20 +893,11 @@ static ordered_json responses_tools_to_chat(const json& tools) {
   return out;
 }
 
-static void do_responses(const HttpRequest& rq, ResponseWriter& w) {
-  json body;
-  try {
-    body = json::parse(rq.body);
-  } catch (const std::exception& e) {
-    err_json(w, 400, std::string("invalid json: ") + e.what(), "invalid_request_error", "");
-    return;
-  }
-
+// Responses 请求 -> 等价 chat 请求（input/instructions/tools/text.format 全部转换）
+static bool responses_to_chat(const json& body, json& cb, std::string& err) {
   ordered_json messages;
-  std::string err;
   if (!responses_input_to_messages(body.contains("input") ? body["input"] : json(), messages, err)) {
-    err_json(w, 400, err, "invalid_request_error", "");
-    return;
+    return false;
   }
   if (body.contains("instructions") && body["instructions"].is_string() &&
       !body["instructions"].get<std::string>().empty()) {
@@ -793,12 +912,11 @@ static void do_responses(const HttpRequest& rq, ResponseWriter& w) {
     messages = with_sys;
   }
   if (messages.empty()) {
-    err_json(w, 400, "'input' must contain at least one message", "invalid_request_error", "");
-    return;
+    err = "'input' must contain at least one message";
+    return false;
   }
 
-  // 拼一份等价的 chat 请求，复用同一条生成链路
-  json cb;
+  cb = json::object();
   cb["messages"] = messages;
   cb["model"] = body.value("model", g_cfg.model_alias);
   cb["stream"] = body.value("stream", false);
@@ -835,50 +953,45 @@ static void do_responses(const HttpRequest& rq, ResponseWriter& w) {
       if (f.contains("name")) rf["json_schema"]["name"] = f["name"];
       cb["response_format"] = rf;
     } else if (!ft.empty() && ft != "text") {
-      err_json(w, 400, "unsupported text.format.type: " + ft, "invalid_request_error", "");
-      return;
+      err = "unsupported text.format.type: " + ft;
+      return false;
     }
   }
   if (body.contains("metadata")) cb["metadata"] = body["metadata"];
+  return true;
+}
 
-  ChatParams cp = parse_params(cb);
-  if (cp.err) {
-    err_json(w, 400, cp.err_msg, "invalid_request_error", cp.err_code);
-    return;
-  }
-  json tools_arg = cb.contains("tools") && cb["tools"].is_array() ? cb["tools"] : json::array();
-  bool inject_effort = (cp.inject_effort >= 0) ? (cp.inject_effort == 1) : g_cfg.thinking_effort_inject;
-  PromptParts pp = compose_spark(messages, cp.thinking, g_cfg.system_prompt, tools_arg, cp.effort, inject_effort,
-                                 g_cfg.system_in_prompt, cp.forced_tool, cp.require_tool, cp.single_tool);
-  if (!pp.ok) {
-    err_json(w, 400, pp.err, "invalid_request_error", "");
+static void do_responses(const HttpRequest& rq, ResponseWriter& w) {
+  json body;
+  try {
+    body = json::parse(rq.body);
+  } catch (const std::exception& e) {
+    err_json(w, 400, std::string("invalid json: ") + e.what(), "invalid_request_error", "");
     return;
   }
 
-  if (!check_prompt_budget(pp, cp, w)) {
+  json cb;
+  std::string err;
+  if (!responses_to_chat(body, cb, err)) {
+    err_json(w, 400, err, "invalid_request_error", "");
     return;
   }
 
-  GenRequest gr;
-  apply_gen_params(cp, gr);
-  gr.system_prompt = pp.system;
-  gr.prompt_prefix = pp.prefix;
-  gr.prompt_postfix = pp.postfix;
-  gr.text = pp.text;
-  gr.role = (pp.last_role == "tool") ? "tool" : "user";
-  gr.use_tools = cp.use_tools;
-  gr.tools_json = cp.tools_json;
-  gr.relax_guard = cp.use_tools;
-  bool think_grammar_on = (cp.thinking_grammar >= 0) ? (cp.thinking_grammar == 1) : g_cfg.thinking_grammar;
-  if (build_runtime_grammar(cb.contains("response_format") ? cb["response_format"] : json(), cp.use_grammar,
-                            cp.thinking, cp.forced_tool, cp.require_tool, g_cfg.tool_grammar, think_grammar_on,
-                            gr.grammar_str, gr.grammar_type)) {
-    gr.use_grammar = true;
+  PreparedChat pc;
+  int status = 400;
+  std::string msg, code;
+  if (!prepare_chat(cb, false, pc, status, msg, code)) {
+    err_json(w, status, msg, "invalid_request_error", code);
+    return;
   }
-
-  std::string rid = "resp_" + rand_hex(24);
-  bool streaming = cp.stream;
-  bool split_reason = (g_cfg.reasoning_format == "deepseek") && cp.thinking;
+  ChatParams& cp = pc.cp;
+  GenRequest& gr = pc.gr;
+  pc.id = "resp_" + rand_hex(24);
+  const std::string& rid = pc.id;
+  bool streaming = pc.streaming;
+  bool split_reason = pc.split_reason;
+  std::string model = body.contains("model") && body["model"].is_string() ? body["model"].get<std::string>()
+                                                                         : g_cfg.model_alias;
 
   if (reject_if_queue_full(w)) {
     return;
@@ -893,14 +1006,16 @@ static void do_responses(const HttpRequest& rq, ResponseWriter& w) {
     if (!w.write_sse_start()) {
       return;
     }
-    ResponsesSse rsse(w, rid, g_cfg.model_alias);
+    ResponsesSse rsse(w, rid, model);
     rsse.emit_created();
     StreamParser parser(rsse, split_reason, cp.use_tools && g_cfg.stream_tool_parse);
-    ret = run_core(pp, gr, parser, res, plan);
+    ret = run_core(pc.pp, gr, parser, res, plan);
     bool ok = (ret == RKNN3_SUCCESS);
     json usage = responses_usage(res);
     if (ok) {
-      rsse.finish(usage, "completed");
+      rsse.finish(usage, res.finish_reason == "length" ? "incomplete" : "completed");
+    } else {
+      rsse.fail("inference failed ret=" + std::to_string(ret));
     }
     g_m.record((double)((long)getCurrentTimeUs() - t0) / 1000.0, res.prompt_tokens, res.completion_tokens, ok,
                res.degeneration_guard, res.veto_hits, true, rsse.tool_count() > 0);
@@ -912,21 +1027,37 @@ static void do_responses(const HttpRequest& rq, ResponseWriter& w) {
 
   AccHandler acc;
   StreamParser parser(acc, split_reason, cp.use_tools);
-  ret = run_core(pp, gr, parser, res, plan);
+  ret = run_core(pc.pp, gr, parser, res, plan);
   bool ok = (ret == RKNN3_SUCCESS);
   if (!ok) {
     err_json(w, 500, "inference failed ret=" + std::to_string(ret), "server_error", "");
     return;
   }
   std::string content = acc.text;
-  trim_front(content);
-  endswith_trim_special(content);
+  std::string reasoning = acc.reasoning;
+  if (!g_slots.enabled()) {
+    trim_front(content);
+    endswith_trim_special(content);
+    trim_front(reasoning);
+    if (reasoning.compare(0, strlen(TAG_THINK_OPEN), TAG_THINK_OPEN) == 0) {
+      reasoning.erase(0, strlen(TAG_THINK_OPEN));
+    }
+  }
   g_m.record((double)((long)getCurrentTimeUs() - t0) / 1000.0, res.prompt_tokens, res.completion_tokens, ok,
              res.degeneration_guard, res.veto_hits, false, !acc.calls.empty());
   LOGF("RESP %s json prompt=%ld completion=%ld slot=%d tools=%d ret=%d", rid.c_str(), res.prompt_tokens,
        res.completion_tokens, plan.slot, (int)acc.calls.size(), ret);
 
   ordered_json output = ordered_json::array();
+  if (!reasoning.empty()) {
+    ordered_json item;
+    item["type"] = "reasoning";
+    item["id"] = "rs_" + rand_hex(16);
+    item["status"] = "completed";
+    item["summary"] = ordered_json::array();
+    item["content"] = ordered_json::array({ordered_json{{"type", "reasoning_text"}, {"text", reasoning}}});
+    output.push_back(item);
+  }
   for (size_t i = 0; i < acc.calls.size(); ++i) {
     ordered_json item;
     item["type"] = "function_call";
@@ -955,11 +1086,262 @@ static void do_responses(const HttpRequest& rq, ResponseWriter& w) {
   if (res.finish_reason == "length") {
     resp["incomplete_details"] = ordered_json{{"reason", "max_output_tokens"}};
   }
-  resp["model"] = g_cfg.model_alias;
+  resp["model"] = model;
   resp["output"] = output;
   resp["system_fingerprint"] = g_fingerprint;
   resp["usage"] = responses_usage(res);
+  resp["timings"] = timings_json(res);
   w.write_full(200, safe_dump(resp), "application/json");
+}
+
+// ------------------------------------------------------------------ Anthropic Messages API
+static void do_anthropic_messages(const HttpRequest& rq, ResponseWriter& w) {
+  json body;
+  try {
+    body = json::parse(rq.body);
+  } catch (const std::exception& e) {
+    anthropic_error(w, 400, "invalid_request_error", std::string("invalid json: ") + e.what());
+    return;
+  }
+  ordered_json chat;
+  std::string err;
+  if (!anthropic_to_chat(body, chat, err)) {
+    anthropic_error(w, 400, "invalid_request_error", err);
+    return;
+  }
+  PreparedChat pc;
+  int status = 400;
+  std::string msg, code;
+  if (!prepare_chat(chat, true, pc, status, msg, code)) {
+    anthropic_error(w, status, "invalid_request_error", msg);
+    return;
+  }
+  ChatParams& cp = pc.cp;
+  GenRequest& gr = pc.gr;
+  std::string model = body.value("model", g_cfg.model_alias);
+  pc.id = "msg_" + rand_hex(24);
+  const std::string& id = pc.id;
+
+  if (queue_full()) {
+    anthropic_error(w, 429, "rate_limit_error", "inference queue is full, retry later");
+    return;
+  }
+
+  long t0 = (long)getCurrentTimeUs();
+  GenResult res;
+  SlotPlan plan;
+  int ret;
+
+  if (pc.streaming) {
+    if (!w.write_sse_start()) {
+      return;
+    }
+    AnthropicSse asse(w, id, model, pc.prompt_tokens);
+    asse.start();
+    StreamParser parser(asse, pc.split_reason, cp.use_tools && g_cfg.stream_tool_parse);
+    ret = run_core(pc.pp, gr, parser, res, plan);
+    bool ok = (ret == RKNN3_SUCCESS);
+    std::string stop_sequence;
+    std::string stop_reason = anthropic_stop_reason(res, asse.tool_count() > 0, stop_sequence);
+    if (ok) {
+      asse.finish(stop_reason, stop_sequence, res.completion_tokens);
+    } else {
+      asse.fail("inference failed ret=" + std::to_string(ret));
+    }
+    g_m.record((double)((long)getCurrentTimeUs() - t0) / 1000.0, res.prompt_tokens, res.completion_tokens, ok,
+               res.degeneration_guard, res.veto_hits, true, asse.tool_count() > 0);
+    LOGF("ANTH %s stream prompt=%ld completion=%ld stop=%s slot=%d tools=%d ret=%d", id.c_str(), res.prompt_tokens,
+         res.completion_tokens, stop_reason.c_str(), plan.slot, asse.tool_count(), ret);
+    // Anthropic 的流以 message_stop 收尾，没有 OpenAI 的 [DONE] 哨兵
+    return;
+  }
+
+  AccHandler acc;
+  StreamParser parser(acc, pc.split_reason, cp.use_tools);
+  ret = run_core(pc.pp, gr, parser, res, plan);
+  if (ret != RKNN3_SUCCESS) {
+    anthropic_error(w, 500, "api_error", "inference failed ret=" + std::to_string(ret));
+    return;
+  }
+  std::string content = acc.text;
+  std::string reasoning = acc.reasoning;
+  // 槽位续接依赖客户端回放的内容与原始生成文本逐字相同；开槽位时不做裁剪
+  if (!g_slots.enabled()) {
+    trim_front(content);
+    endswith_trim_special(content);
+    trim_front(reasoning);
+    if (reasoning.compare(0, strlen(TAG_THINK_OPEN), TAG_THINK_OPEN) == 0) {
+      reasoning.erase(0, strlen(TAG_THINK_OPEN));
+    }
+  }
+  AccHandler cleaned = acc;
+  cleaned.text = content;
+  cleaned.reasoning = reasoning;
+  g_m.record((double)((long)getCurrentTimeUs() - t0) / 1000.0, res.prompt_tokens, res.completion_tokens, true,
+             res.degeneration_guard, res.veto_hits, false, !acc.calls.empty());
+  ordered_json out = anthropic_message(id, model, cleaned, res);
+  LOGF("ANTH %s json prompt=%ld completion=%ld slot=%d tools=%d ret=%d", id.c_str(), res.prompt_tokens,
+       res.completion_tokens, plan.slot, (int)acc.calls.size(), ret);
+  w.write_full(200, safe_dump(out), "application/json");
+}
+
+static void do_anthropic_count_tokens(const HttpRequest& rq, ResponseWriter& w) {
+  json body;
+  try {
+    body = json::parse(rq.body);
+  } catch (const std::exception& e) {
+    anthropic_error(w, 400, "invalid_request_error", std::string("invalid json: ") + e.what());
+    return;
+  }
+  ordered_json chat;
+  std::string err;
+  if (!anthropic_to_chat(body, chat, err)) {
+    anthropic_error(w, 400, "invalid_request_error", err);
+    return;
+  }
+  PreparedChat pc;
+  int status = 400;
+  std::string msg, code;
+  if (!prepare_chat(chat, true, pc, status, msg, code)) {
+    anthropic_error(w, status, "invalid_request_error", msg);
+    return;
+  }
+  ordered_json out;
+  out["input_tokens"] = pc.prompt_tokens;
+  w.write_full(200, safe_dump(out), "application/json");
+}
+
+// ------------------------------------------------------------------ token 计数（llama.cpp 兼容）
+static void do_chat_input_tokens(const HttpRequest& rq, ResponseWriter& w) {
+  json body;
+  try {
+    body = json::parse(rq.body);
+  } catch (const std::exception& e) {
+    err_json(w, 400, std::string("invalid json: ") + e.what(), "invalid_request_error", "");
+    return;
+  }
+  PreparedChat pc;
+  int status = 400;
+  std::string msg, code;
+  if (!prepare_chat(body, false, pc, status, msg, code)) {
+    err_json(w, status, msg, "invalid_request_error", code);
+    return;
+  }
+  ordered_json out;
+  out["input_tokens"] = pc.prompt_tokens;
+  w.write_full(200, safe_dump(out), "application/json");
+}
+
+static void do_responses_input_tokens(const HttpRequest& rq, ResponseWriter& w) {
+  json body;
+  try {
+    body = json::parse(rq.body);
+  } catch (const std::exception& e) {
+    err_json(w, 400, std::string("invalid json: ") + e.what(), "invalid_request_error", "");
+    return;
+  }
+  json cb;
+  std::string err;
+  if (!responses_to_chat(body, cb, err)) {
+    err_json(w, 400, err, "invalid_request_error", "");
+    return;
+  }
+  PreparedChat pc;
+  int status = 400;
+  std::string msg, code;
+  if (!prepare_chat(cb, false, pc, status, msg, code)) {
+    err_json(w, status, msg, "invalid_request_error", code);
+    return;
+  }
+  ordered_json out;
+  out["object"] = "response.input_tokens";
+  out["input_tokens"] = pc.prompt_tokens;
+  w.write_full(200, safe_dump(out), "application/json");
+}
+
+// ------------------------------------------------------------------ /props、/tokenize、/detokenize
+static void do_props(ResponseWriter& w) {
+  ordered_json p;
+  p["version"] = SPARK_SERVER_VERSION;
+  p["model_path"] = g_cfg.eng.model_path;
+  p["model_alias"] = g_cfg.model_alias;
+  p["n_ctx"] = g_engine.model_max_ctx();
+  p["n_vocab"] = g_engine.vocab_size();
+  p["total_slots"] = g_slots.enabled() ? g_slots.max_slots() : 1;
+  p["build_info"] = g_fingerprint;
+  p["system_prompt"] = g_cfg.system_prompt;
+  p["modalities"] = ordered_json{{"vision", false}, {"video", false}, {"audio", false}};
+  p["endpoint_slots"] = true;
+  p["endpoint_props"] = true;
+  p["endpoint_metrics"] = true;
+  p["is_sleeping"] = false;
+  p["kv_slots"] = g_cfg.kv_slots;
+  ordered_json params;
+  params["temperature"] = g_cfg.temperature;
+  params["top_k"] = g_cfg.top_k;
+  params["top_p"] = g_cfg.top_p;
+  params["repeat_penalty"] = g_cfg.repeat_penalty;
+  params["frequency_penalty"] = g_cfg.frequency_penalty;
+  params["presence_penalty"] = g_cfg.presence_penalty;
+  params["max_new_tokens"] = g_cfg.max_new_tokens;
+  params["thinking"] = g_cfg.default_thinking;
+  params["reasoning_format"] = g_cfg.reasoning_format;
+  p["default_generation_settings"] = ordered_json{{"params", params}, {"n_ctx", g_engine.model_max_ctx()}};
+  w.write_full(200, safe_dump(p), "application/json");
+}
+
+static void do_tokenize(const HttpRequest& rq, ResponseWriter& w) {
+  json body;
+  try {
+    body = json::parse(rq.body);
+  } catch (...) {
+    err_json(w, 400, "invalid json", "invalid_request_error", "");
+    return;
+  }
+  if (!body.contains("content") || !body["content"].is_string()) {
+    err_json(w, 400, "'content' is required", "invalid_request_error", "");
+    return;
+  }
+  std::vector<int32_t> ids;
+  {
+    FifoGuard guard(g_engine_gate);
+    g_engine.encode_tokens(body["content"].get<std::string>(), ids);
+  }
+  ordered_json arr = ordered_json::array();
+  for (size_t i = 0; i < ids.size(); ++i) {
+    arr.push_back(ids[i]);
+  }
+  ordered_json out;
+  out["tokens"] = arr;
+  w.write_full(200, safe_dump(out), "application/json");
+}
+
+static void do_detokenize(const HttpRequest& rq, ResponseWriter& w) {
+  json body;
+  try {
+    body = json::parse(rq.body);
+  } catch (...) {
+    err_json(w, 400, "invalid json", "invalid_request_error", "");
+    return;
+  }
+  if (!body.contains("tokens") || !body["tokens"].is_array()) {
+    err_json(w, 400, "'tokens' must be an array", "invalid_request_error", "");
+    return;
+  }
+  std::vector<int32_t> ids;
+  for (size_t i = 0; i < body["tokens"].size(); ++i) {
+    if (body["tokens"][i].is_number()) {
+      ids.push_back(body["tokens"][i].get<int32_t>());
+    }
+  }
+  std::string text;
+  {
+    FifoGuard guard(g_engine_gate);
+    text = g_engine.decode_range(ids, 0, (int)ids.size());
+  }
+  ordered_json out;
+  out["content"] = text;
+  w.write_full(200, safe_dump(out), "application/json");
 }
 
 // ------------------------------------------------------------------ /v1/embeddings
@@ -1062,12 +1444,25 @@ void dispatch(const HttpRequest& rq, ResponseWriter& w) {
     return;
   }
   // 健康检查不要求 api-key：外部的服务守护/容器探针拿不到密钥
-  if ((rq.method == "GET" || rq.method == "HEAD") && (rq.path == "/health" || rq.path == "/healthz")) {
+  if ((rq.method == "GET" || rq.method == "HEAD") &&
+      (rq.path == "/health" || rq.path == "/healthz" || rq.path == "/v1/health")) {
     do_health(w, rq.method == "HEAD");
     return;
   }
   if (!g_cfg.http.api_key.empty() && !api_key_ok(rq, g_cfg.http.api_key)) {
     err_json(w, 401, "missing or invalid api key", "authentication_error", "");
+    return;
+  }
+  if (rq.method == "GET" && rq.path == "/props") {
+    do_props(w);
+    return;
+  }
+  if (rq.method == "POST" && rq.path == "/tokenize") {
+    do_tokenize(rq, w);
+    return;
+  }
+  if (rq.method == "POST" && rq.path == "/detokenize") {
+    do_detokenize(rq, w);
     return;
   }
   if (rq.method == "GET" && rq.path.compare(0, 11, "/v1/models/") == 0) {
@@ -1098,6 +1493,25 @@ void dispatch(const HttpRequest& rq, ResponseWriter& w) {
   }
   if (rq.method == "POST" && (rq.path == "/v1/responses" || rq.path == "/responses")) {
     do_responses(rq, w);
+    return;
+  }
+  if (rq.method == "POST" &&
+      (rq.path == "/v1/chat/completions/input_tokens" || rq.path == "/chat/completions/input_tokens")) {
+    do_chat_input_tokens(rq, w);
+    return;
+  }
+  if (rq.method == "POST" &&
+      (rq.path == "/v1/responses/input_tokens" || rq.path == "/responses/input_tokens")) {
+    do_responses_input_tokens(rq, w);
+    return;
+  }
+  // Anthropic Messages API（Claude Code / Anthropic SDK）
+  if (rq.method == "POST" && rq.path == "/v1/messages") {
+    do_anthropic_messages(rq, w);
+    return;
+  }
+  if (rq.method == "POST" && rq.path == "/v1/messages/count_tokens") {
+    do_anthropic_count_tokens(rq, w);
     return;
   }
   if (rq.method == "POST" && (rq.path == "/v1/embeddings" || rq.path == "/embeddings")) {

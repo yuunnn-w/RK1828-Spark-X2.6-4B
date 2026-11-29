@@ -32,6 +32,11 @@ class ResponseWriter {
   virtual void write_status_only(int status, const std::string& ctype) = 0;  // HEAD
   virtual bool write_sse_start() = 0;
   virtual bool write_sse_data(const std::string& payload) = 0;
+  // 命名 SSE 事件（Anthropic 的 message_start/content_block_delta 等）；默认退化为 data-only
+  virtual bool write_sse_event(const std::string& event, const std::string& payload) {
+    (void)event;
+    return write_sse_data(payload);
+  }
   virtual void write_sse_end() = 0;
   virtual bool alive() = 0;
 };
@@ -49,7 +54,7 @@ struct HttpServerOptions {
   int write_timeout_sec = 900;   // 写超时
   int idle_keepalive_sec = 45;   // keep-alive 空闲超时
   int max_requests_per_conn = 2000;
-  std::string server_name = "rknn3-spark-server/1.0";
+  std::string server_name = "rknn3-spark-server";  // 作为响应的 Server 头；main 里会拼上版本号
   std::string api_key;           // 非空则要求 Authorization: Bearer <key>
 };
 

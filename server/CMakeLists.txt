@@ -62,6 +62,7 @@ add_executable(rknn_spark_server
     cpp/prompt.cpp
     cpp/openai.cpp
     cpp/endpoints.cpp
+    cpp/anthropic.cpp
     cpp/engine.cpp
     cpp/httpd.cpp
     cpp/kvslots.cpp

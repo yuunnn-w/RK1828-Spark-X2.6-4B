@@ -9,6 +9,11 @@
 8 核 `0xff`；服务端默认采样 = 模型厂商 `generation_config.json`。
 所有脚本在 `tools/`，可复现。
 
+> **哪些数字还有效**：§1（转换侧量化质量）与卡内存/速度类结论不受服务改动影响。
+> §2、§6 这类"模型答得对不对"的数字是在服务端思考标记写错（`docs/server.md` §4.4）的情况下测的，
+> prompt 与官方 `chat_template` 不一致；修好之后同一条 prompt 的输出会变（fib 对照已经实测到变化）。
+> 引用这些百分比之前请先用 `tools/eval_llm.py` / `tools/fib_probe.py` 重跑一轮。
+
 ---
 
 ## 1. 量化质量（转换机侧，GPU）

@@ -84,6 +84,9 @@ static void print_usage(const char* prog) {
       "  --ngram-len N --ngram-ban-at N   token 级 n-gram 熔断（默认 8 / 出现 3 次即禁止）\n"
       "  --loop-max-occurrences N         文本级长块熔断（默认 3，0=关闭）\n"
       "  --fuse-off              关掉全部三层熔断（只靠 EOS / 上下文窗口 / 墙钟超时收尾）\n"
+      "  --reasoning-format deepseek|none|auto  思考内容放 message.reasoning_content、正文放 content\n"
+      "                          （默认 deepseek，与 llama.cpp 的 --reasoning-format auto 一致）；\n"
+      "                          none = 不拆分，思考标记留在 content 里\n"
       "  --thinking-effort-inject on|off  是否把官方那句 'Now the system is invoked with `thinking_effort=…`'\n"
       "                          写进 system（默认 on=与官方模板一致；off 可避免模型复述它）\n"
       "  --reasoning-effort high|low|none|minimal  默认思考档位（默认为空 = 跟官方模板一致用 high；\n"
@@ -241,6 +244,15 @@ int main(int argc, char** argv) {
   }
 
   g_cfg.http.api_key = trim_copy(g_cfg.http.api_key);
+  g_cfg.http.server_name = g_cfg.http.server_name + "/" + SPARK_SERVER_VERSION;
+  // 思考分离只有两种行为；auto 与 llama.cpp 一样等同 deepseek
+  if (g_cfg.reasoning_format == "auto") {
+    g_cfg.reasoning_format = "deepseek";
+  }
+  if (g_cfg.reasoning_format != "deepseek" && g_cfg.reasoning_format != "none") {
+    LOGF("--reasoning-format 只接受 deepseek|none|auto，收到 '%s'，按 deepseek 处理", g_cfg.reasoning_format.c_str());
+    g_cfg.reasoning_format = "deepseek";
+  }
   if (print_config_only) {
     print_effective_config();
   }
@@ -265,7 +277,7 @@ int main(int argc, char** argv) {
   signal(SIGTERM, on_signal);
   signal(SIGINT, on_signal);
 
-  LOGF("=== rknn_spark_server starting ===");
+  LOGF("=== rknn_spark_server %s starting ===", SPARK_SERVER_VERSION);
   LOGF("model=%s core_mask=%02x ctx=%d sampler=%s kv_slots=%d", g_cfg.eng.model_path.c_str(), g_cfg.eng.core_mask,
        g_cfg.eng.max_context_len, g_cfg.use_runtime_sampler ? "runtime" : "custom(veto)", g_cfg.kv_slots);
 

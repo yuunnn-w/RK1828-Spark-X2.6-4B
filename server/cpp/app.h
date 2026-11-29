@@ -56,6 +56,7 @@ extern const char* const TAG_ARGV_OPEN;
 extern const char* const TAG_ARGV_CLOSE;
 
 extern const char* const g_fingerprint;
+extern const char* const SPARK_SERVER_VERSION;
 
 // ------------------------------------------------------------------ 配置
 struct AppConfig {
@@ -83,7 +84,7 @@ struct AppConfig {
   bool allow_raw_prompt = true;  // /v1/completions
   std::string model_alias = "Spark-X2.6-4B";
   std::string system_prompt = "you are a helpful assistant.";
-  std::string reasoning_format = "none";  // none | deepseek
+  std::string reasoning_format = "deepseek";  // deepseek | none（auto 视同 deepseek，与 llama.cpp 默认一致）
   std::string reasoning_effort;          // 默认思考档位：空 = 官方模板默认 high；可填 high|low|none|minimal
   bool thinking_effort_inject = true;    // 官方模板会把 "Now the system is invoked with thinking_effort=..." 写进 system
   bool system_in_prompt = true;          // 整段 ChatML（含 system 块）拼进 prompt 文本，而不是交给 set_chat_template

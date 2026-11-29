@@ -1,6 +1,77 @@
 # Changelog
 
-## [未发布]
+## v1.2.0 — 2026-11-29
+
+对着 llama.cpp 的 llama-server 把对外协议过了一遍，并修掉一个真 bug：思考通道的标记常量写错，
+导致开着思考时 `content` 永远是空的。顺带补上 Anthropic Messages、token 计数、`/props` 这些
+llama.cpp 已经有、这边缺的接口。验收：`tools/protocol_check.py` 24 项通过（含 `--slots on`
+的多轮槽位续接），`tools/agent_check.py`（思考 on + 流式 + 两轮工具调用）与
+`tools/slot_think_check.py` 通过。模型行为类的旧数字要重测，见本节末尾"待重测"。
+
+### 修复
+
+- **思考通道标记写错，导致开思考时 `content` 永远为空**：`server/cpp/app.cpp` 里的思考开/闭标记常量是
+  `" thinking"` 和 `" response"`，而模型和官方模板用的是 `&lt;think&gt;` / `&lt;/think&gt;`。
+  后果不止一处：切分器永远找不到思考结束标记，整段输出（含正式回答）都进 `reasoning_content`，
+  `content` 是空串；关思考时拼在 prompt 末尾的生成后缀也是错的；多轮历史里回放 assistant 消息、
+  以及 KV 槽位按文本前缀续接，都对不上卡上的原始文本。
+  修正后 `tools/protocol_check.py` 的 `reasoning split`、`anthropic thinking`、多轮槽位续接全部通过，
+  实测同一条 prompt 的思考段与答案段分别落在 `reasoning_content` 与 `content` 里。
+- **`tool_choice:"none"` 仍会把工具定义写进 system**：现在这种请求不带工具说明，模型不会再去调工具。
+- **错误体补齐 OpenAI 字段**：`error.param`（null）与 `error.code`（无值时为 null）。超窗错误带
+  `code: "context_length_exceeded"`。
+- **`logprobs` 字段名对齐 OpenAI/llama.cpp**：`id` / `token` / `bytes` / `logprob` / `top_logprobs`，
+  去掉自造的 `token_id`。
+- **`/v1/responses` 流式补全**：先发 `response.in_progress`；思考段作为 `reasoning` item 和
+  `response.reasoning_text.*` 事件输出（原来直接丢弃）；被 `max_output_tokens` 截断时
+  `status:"incomplete"` + `incomplete_details`；`output` 数组按 `output_index` 排序；出错时发
+  `error` 事件而不是静默收尾。`model` 回显请求里的值。
+- CORS 放行 `anthropic-version` / `anthropic-beta`。
+
+### 新增
+
+- **Anthropic Messages API**：`POST /v1/messages`（流式 + 非流式）与 `POST /v1/messages/count_tokens`。
+  `system`、内容块（`text` / `tool_use` / `tool_result` / `thinking` / `image`）、`tools[].input_schema`、
+  `tool_choice`（`auto/any/none/tool`）、`stop_sequences`、`thinking:{type:enabled|disabled}` 都有映射；
+  响应给出 `thinking` / `text` / `tool_use` 块、`stop_reason`（`end_turn`/`max_tokens`/`tool_use`/
+  `stop_sequence`）和 `usage.cache_read_input_tokens`。流式按 Anthropic 的事件流（`message_start` →
+  `content_block_start/delta/stop` → `message_delta` → `message_stop`，不带 OpenAI 的 `[DONE]`）。
+  实现方式与 llama.cpp 相同：转换后复用同一条 chat 链路，所以三种协议共享采样、排队与 KV 槽位。
+- **token 计数端点**：`/v1/chat/completions/input_tokens`、`/v1/responses/input_tokens`、
+  `/tokenize`、`/detokenize`（用模型自带词表，不做生成）。
+- **`GET /props`**：模型路径、上下文长度、词表大小、槽位数、默认采样值；**`GET /v1/health`** 作为
+  `/health` 的别名。
+- **响应带 `timings` 对象**（`prompt_n/prompt_ms/prompt_per_second/predicted_n/...`），字段名与
+  llama.cpp 一致；流式在收尾块和 usage 块上给出。原有的 `usage.prefill_ms` 等字段保持不变。
+- **`reasoning_format` 默认改为 `deepseek`**（思考进 `reasoning_content`），与 llama.cpp 的
+  `--reasoning-format auto` 一致；`--reasoning-format none` 或请求级 `reasoning_format:"none"` 回到
+  旧行为。非法取值会被纠正并写日志。
+- `tools/agent_check.py`：Agent 用法端到端检查（思考开着 + 流式 + 两轮工具调用回放）。
+- 版本号收敛到一处（`app.cpp` 的 `SPARK_SERVER_VERSION`，本次为 `1.2.0`）：响应头 `Server:`、
+  `GET /props` 的 `version`、`/v1/models` 的 `meta.server_version` 都读它。`system_fingerprint`
+  同步更新，因为提示词模板里的思考标记变了。
+
+### 重构
+
+- `endpoints.cpp`：把"解析参数 → 组装提示 → token 预算 → grammar"抽成 `prepare_chat()`，
+  OpenAI / Responses / Anthropic 三条协议路径共用；`responses_to_chat()` 独立出来，
+  `/v1/responses` 与它的 `input_tokens` 走同一份转换。
+
+### 待重测（下列数字来自修正前）
+
+- `docs/benchmarks.md` 和 `docs/server.md` §4.1/§4.3 的模型行为数字是在错误的思考标记下测出来的：
+  prompt 与模型自带的 `chat_template` 不一致，引用前要重跑。
+- 已经重跑过的两项：`--thinking-grammar` 的对照结论不变（换成真正的思考结束标记后，grammar on/off
+  仍然逐字节相同，84 token、`content` 空），所以"只思考不作答"确实是模型/运行时行为；
+  但 §4.1 表里"关思考就能写出代码"这一行反了 —— 现在 thinking off 的 fib 输出变成 139 token 的复述，
+  没有出现 `def fib`。这条以前是靠错误后缀 `" response"` 侥幸得到的，不能作为推荐配置。
+- 新增 `tools/slot_think_check.py`：开思考 + 长 system 的两轮对话，第二轮复用前缀 1601 token、
+  答案正确；不回放 `reasoning_content` 时退回冷启动，结果仍正确。
+  最终二进制上：`tools/protocol_check.py` 22 项通过、`tools/agent_check.py`（思考 on + 流式 +
+  两轮工具调用）通过、`tools/slot_think_check.py` 通过。
+- `/v1/completions` 补上流式（`text_completion` 分片 + `stream_options.include_usage`）。
+  之前客户端传 `stream:true` 会拿到一个整包 JSON，是协议错误。
+- 排队满时各协议用各自的错误体回 429（Anthropic 路径此前会连着写两份响应）。
 
 ### 新增（默认关闭）
 

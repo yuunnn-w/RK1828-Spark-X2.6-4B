@@ -91,7 +91,13 @@ rknn_spark_server --params-file params.json --print-config
 ```
 
 鉴权：`--api-key K` 打开后，客户端要带 `Authorization: Bearer K` 或 `X-API-Key: K`
-（scheme 不区分大小写，key 必须完全一致；`/health`、`/healthz` 除外）。
+（scheme 不区分大小写，key 必须完全一致；`/health`、`/healthz`、`/v1/health` 除外）。
+Anthropic 客户端习惯用 `x-api-key`，这条同样接受，不需要额外配置。
+
+服务版本只有一个来源：`server/cpp/app.cpp` 里的 `SPARK_SERVER_VERSION`。它出现在响应头 `Server:`、
+`GET /props` 的 `version`、以及 `/v1/models` 的 `meta.server_version` 里。
+`system_fingerprint` 单独标识提示词模板；改 `compose_spark()` 的拼接（例如思考标记）时要一起更新，
+客户端和槽位对拍靠它区分两套 prompt。
 
 完整参数列表：`rknn_spark_server --help`。
 
@@ -104,11 +110,17 @@ KV 槽位的镜像放在内存盘里。`deploy/start.sh` 会检查 `KV_SLOT_DIR`
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `POST` | `/v1/chat/completions` | 主接口，参数见下方列表；`n>1` 返回 400 || `POST` | `/v1/completions` | 传统补全。`prompt` 原样送进模型，不做 chat 包装，适合评测和底层实验 |
+| `POST` | `/v1/chat/completions` | 主接口，参数见下方列表；`n>1` 返回 400 |
+| `POST` | `/v1/completions` | 传统补全（流式 + 非流式）。`prompt` 原样送进模型，不做 chat 包装，也不做思考/工具通道分离，适合评测和底层实验 |
 | `POST` | `/v1/responses` | OpenAI Responses API（流式 + 非流式）。`instructions`、`input`（字符串或 item 数组）、扁平 `tools`、`tool_choice`、`max_output_tokens`、`reasoning.effort`、`text.format` |
+| `POST` | `/v1/messages` | Anthropic Messages API（流式 + 非流式），见 §3.3。Claude Code / Anthropic SDK 可直接接入 |
+| `POST` | `/v1/messages/count_tokens` | Anthropic 的输入 token 计数（`{"input_tokens": N}`） |
+| `POST` | `/v1/chat/completions/input_tokens`、`/v1/responses/input_tokens` | 同一条链路的输入 token 计数，不做生成 |
+| `POST` | `/tokenize`、`/detokenize` | 用模型自带词表编码/解码（`{"content":...}` → `{"tokens":[...]}`） |
+| `GET` | `/props` | 运行时参数：服务版本、模型路径、上下文长度、词表大小、默认采样值、槽位数 |
 | `POST` | `/v1/embeddings` | 词嵌入表均值池化 + L2 归一化（本模型 2560 维）。只是近似嵌入，不是训练过的 embedding 模型 |
 | `GET` | `/v1/models`, `/v1/models/{id}` | 模型列表。`properties.context_length`、`capabilities`、`supported_parameters`，`meta` 里有量化方式和 KV 槽位配置 |
-| `GET`/`HEAD` | `/health`, `/healthz` | 就绪探针。模型没加载完返回 503；不需要 api-key |
+| `GET`/`HEAD` | `/health`, `/healthz`, `/v1/health` | 就绪探针。模型没加载完返回 503；不需要 api-key |
 | `GET` | `/metrics` | Prometheus 文本；`/stats` 是同一份数据的 JSON |
 | `GET` | `/v1/slots` | KV 槽位表：空闲/在卡/已换出、镜像大小、命中次数。没开槽位时给单 slot 状态 |
 | `POST` | `/slots/{id}/pause\|resume\|interrupt` | 对应 `rknn3_session_pause/resume/stop` |
@@ -121,7 +133,8 @@ KV 槽位的镜像放在内存盘里。`deploy/start.sh` 会检查 `KV_SLOT_DIR`
 - 流式：`stream`、`stream_options.include_usage`
 - 长度与停止：`max_tokens` / `max_completion_tokens` / `n_predict`、`stop`
 - 采样：`temperature`、`top_p`、`top_k`、`frequency_penalty`、`presence_penalty`、`repeat_penalty`、`seed`
-- 概率与偏置：`logprobs`、`top_logprobs`、`logit_bias`
+- 概率与偏置：`logprobs`、`top_logprobs`、`logit_bias`（这三项只在非流式下给；
+  `logit_bias` 的 key 只认 token id 的十进制字符串，不像 llama.cpp 那样接受 token 文本）
 - 工具与格式：`tools`、`tool_choice`、`parallel_tool_calls`、`response_format`
 - 思考控制：`reasoning_format`、`reasoning_effort`、`chat_template_kwargs.{thinking,enable_thinking,thinking_effort_inject}`
 
@@ -142,8 +155,14 @@ runtime 的 `n_decode_tokens` 和请求上限差一个（实测 `max_new_tokens=
 `usage` 里额外有 `prefill_ms/decode_ms/e2e_ms/tokens_per_second`；触发过复读熔断时给
 `degeneration_veto` / `degeneration_loop` / `degeneration_guard`；开槽位时还有
 `prompt_tokens_details.cached_tokens`、`kv_slot`、`kv_prefix_tokens`、`kv_image_loaded`。
+响应顶层还带一份 `timings`（`prompt_n/prompt_ms/prompt_per_second/predicted_n/predicted_ms/...`），
+字段名与 llama.cpp 的 llama-server 一致，方便已有的压测脚本直接读。
 
-开 `reasoning_format=deepseek`（本部署默认开）后：
+`reasoning_format` 默认是 `deepseek`（与 llama.cpp 的 `--reasoning-format auto` 等价），
+即思考内容进 `reasoning_content`、正文进 `content`。想要旧行为（思考标记留在正文里）用
+`--reasoning-format none`，单个请求也可以用 `reasoning_format: "none"` 覆盖。
+
+开 `reasoning_format=deepseek` 后：
 
 - 非流式：`message.reasoning_content` 是思考，`message.content` 是正式回答。
 - 流式：思考走 `delta.reasoning_content`，正文走 `delta.content`。
@@ -193,6 +212,45 @@ runtime 的 `n_decode_tokens` 和请求上限差一个（实测 `max_new_tokens=
 
 效果：同一会话第二轮提示词 1214 token 时，prefill 从 1214 token 降到 18 token；保存镜像 0.4–1.0 s，
 加载约 0.2 s。槽位开、关两种配置下，贪心输出逐字节一致。
+
+### 3.3 Anthropic Messages API（`/v1/messages`）
+
+接口形状按 Anthropic 官方：请求用 `system` + `messages[].content[]` 内容块，响应用 `content[]`
+块 + `stop_reason`。服务端把它转成内部同一套 chat 链路（同一个提示词模板、同一套采样与槽位），
+所以两个协议共享 KV 槽位和排队，不存在第二份实现。
+
+支持的请求字段：
+
+| Anthropic | 映射到 |
+|---|---|
+| `system`（字符串或 text 块数组） | 首条 `system` 消息 |
+| `messages[].content` 的 `text` / `image` / `document` | 用户/助手文本（图片和文档替换成 `[media omitted]`，模型没有视觉输入） |
+| `messages[]` 里的 `tool_result` 块 | `role:"tool"` 消息（按 `tool_use_id` 对应） |
+| 助手消息里的 `tool_use` 块 | `tool_calls`（`input` 对象序列化成 `arguments`） |
+| 助手消息里的 `thinking` 块 | `reasoning_content`（思考段会重新送进模型，保证和卡上的 KV 对得上） |
+| `tools[].{name,description,input_schema}` | OpenAI 形状的工具定义 |
+| `tool_choice` `auto/any/none/tool` | `auto` / `required` / 不出工具 / 指定函数名；`disable_parallel_tool_use` → `parallel_tool_calls:false` |
+| `max_tokens`、`temperature`、`top_p`、`top_k`、`stop_sequences`、`stream` | 同名参数 |
+| `thinking:{type:"enabled"/"disabled"}` | 开/关思考。`budget_tokens` 只是开关，模型没有思考长度档位 |
+
+响应：`content[]` 依次是 `thinking`（开思考时）、`text`、`tool_use`；`stop_reason` 取
+`end_turn` / `max_tokens` / `tool_use` / `stop_sequence`；`usage` 给 `input_tokens`、
+`output_tokens`、`cache_read_input_tokens`（= 复用/换回的 KV 前缀）。
+
+流式按 Anthropic 的事件流：`message_start` → `content_block_start` → `content_block_delta`
+（`thinking_delta` / `text_delta` / `input_json_delta`）→ `content_block_stop` →
+`message_delta`（`stop_reason` + 输出 token 数）→ `message_stop`。内容块的编号是按实际出现顺序
+分配的：只有正文没有思考时，文本块就是 0 号；工具调用接在正文块后面。
+
+`/v1/messages/count_tokens` 走同一条链路但不生成，返回 `{"input_tokens": N}`。
+Claude Code 会在请求路径上加 `?beta=true`，服务端按路径匹配，忽略查询串。
+
+鉴权用 `x-api-key` 或 `Authorization: Bearer`（和服务其它接口一致），错误体是 Anthropic 形状
+（`{"type":"error","error":{"type":"invalid_request_error","message":...}}`）。
+
+不支持：`vision`/PDF 输入、`server tool_use`（网页搜索等内置工具）、`citations`、
+`cache_control` 显式缓存（缓存由 KV 槽位自己做，不需要客户端标记）、`pause_turn`/`refusal`
+停止类型、`/v1/messages` 的 `metadata` 只接收不使用。
 
 ## 4. 采样与复读
 
@@ -259,6 +317,31 @@ runtime 的 `n_decode_tokens` 和请求上限差一个（实测 `max_new_tokens=
 所以"只复述不作答"不是注入文本造成的，而是 thinking on 下短任务的收尾行为。按任务选：
 数学/推理类开着思考更准（60 题 32 % vs 16 %），"只输出代码"类关掉明显更好。
 
+**这张表测于思考标记修正之前**（见 §4.4）。用修好的服务重跑同一道 fib 题：thinking on 三档预算仍然是
+88 token 后直接 EOS、`content` 为空（与上表一致）；但 thinking off 这一行变了——同一个 prompt 现在生成
+139 token 的"用户要求…需要考虑 n 的范围…"式复述，没有出现 `def fib`。也就是说旧表里"关掉思考就命中"
+是错误后缀（`" response"`）带来的，不能作为建议引用。要给出新的推荐配置，需要按题集重测，
+而不是凭这一条样本。
+
+### 4.4 思考标记：`&lt;think&gt;` / `&lt;/think&gt;`（以及它错过的地方）
+
+服务端的 prompt 拼接必须与模型自带的 `chat_template` 逐字一致，否则模型看到的就不是它训练时的格式。
+从 `Spark-X2.6-4B.tokenizer.gguf` 的 `tokenizer.chat_template` 里读到的权威写法是：
+
+- 生成后缀：`<句开始><|Bot|>` + （开思考 → `&lt;think&gt;`；关思考 → `&lt;/think&gt;`）。
+- 历史里的 assistant 轮：有 `reasoning_content` → `&lt;think&gt;` + 思考 + `&lt;/think&gt;` + 正文 + 工具调用；
+  没有思考 → 只写 `&lt;/think&gt;` + 正文。
+- 工具轮：连续多个 `role:"tool"` 共用一个 `<|Tool|>` 块，结果包在 `<tool_response>…</tool_response>` 里。
+
+`server/cpp/app.cpp` 里的 `TAG_THINK_OPEN` / `TAG_THINK_CLOSE` 曾经写成 `" thinking"` 和 `" response"`
+——不是标记，是带前导空格的英文单词。这一处错误同时影响：开思考时 `content` 永远为空（切分器找不到
+结束标记）、关思考时生成后缀不对、assistant 历史回放不对、KV 槽位按文本前缀续接对不上。
+改回来之后，同一轮请求的思考段与答案段分别进 `reasoning_content` 和 `content`，
+`tools/slot_think_check.py` 里第二轮的复用前缀也从 0 变成 1601 token。
+
+改这两行常量的代价是：**所有与模型行为有关的旧数字都要重测**（§4.1、§4.3、`docs/benchmarks.md`）。
+协议层的结论不受影响，`tools/protocol_check.py` 21 项在修正后全部通过。
+
 ### 4.2 system 块怎么送进模型：`--system-in-prompt`
 
 | 取值 | 行为 |
@@ -284,8 +367,12 @@ runtime 的 `n_decode_tokens` 和请求上限差一个（实测 `max_new_tokens=
 实测结论：这条约束管不到思考段。语法引擎确实会屏蔽 EOS（服务端日志里能看到
 `rknn3_grammar_accept_callback: AcceptToken rejected token_id=1`），但只作用于最终格式段；
 给 fib 题再加硬性 `json_schema` 约束，结果仍然是一段纯思考后 EOS、没有 JSON。
-前三个对照可以用 `tools/thinking_grammar_probe.py` 重跑；把 grammar 要求的结束标记换成无意义字符串
-（模型不认、照旧写自己的标记）需要改 `openai.cpp` 里的 `build_runtime_grammar` 再编译。
+前三个对照可以用 `tools/thinking_grammar_probe.py` 重跑。
+
+**标记修正后重跑过一次**（`docs/server.md` §4.4）：之前那次实验里 grammar 要求的结束标记其实是
+`" response"` 这个不存在的字符串，所以"模型不认"是必然的。换成真正的思考结束标记后再跑，
+grammar on 与 off 的输出仍然逐字节相同（84 token，`content` 空），加硬性 `json_schema` 也没逼出答案。
+结论不变：这不是服务端拼接错误造成的，是模型 + 1.2.0 运行时的行为。
 
 所以这个开关默认关闭，代码留着等新的固件或运行时。眼下可用的两个办法：按任务关思考
 （`reasoning_effort:"none"`，效果见 §4.1），或者客户端收到空 `content` 且没有 `tool_calls` 时自己重试一次。
@@ -315,9 +402,16 @@ journalctl -u rk1828-spark -f
 - **单 session，请求串行**：模型常驻约 4903/5120 MB（权重 2.37 GiB + KV + 内部缓冲），所有推理请求排队执行。
   并发只体现在 HTTP 层和排队上（超过 `--max-queue` 返回 429，`/stats` 有 `queued_now` / `queue_limit`）。
   4 个 KV 槽位解决的是会话切换时的重复 prefill，不是并行推理。
-- **`n>1` 直接拒绝**（400）。已实现：`logit_bias`、`top_logprobs`（1..8）、`reasoning_effort`、`logprobs`、
-  `/v1/completions`、HEAD、`/v1/models/{id}`、429 + `Retry-After`、`/v1/responses`、`/v1/embeddings`
-  （均值池化近似）。未实现：`beam_search`、图片/音频输入、`audio`/`modalities`、`rknn3_session_run_async`。
+- **`n>1` 直接拒绝**（400）。已实现：`logit_bias`、`top_logprobs`（1..8）、`reasoning_effort`、`logprobs`
+  （非流式）、
+  `/v1/completions`、HEAD、`/v1/models/{id}`、429 + `Retry-After`、`/v1/responses`、`/v1/messages`
+  （Anthropic Messages，含流式与 `count_tokens`）、`/v1/chat/completions/input_tokens` 与 `/tokenize`
+  （输入 token 计数）、`/props`、`/v1/embeddings`（均值池化近似）。
+  未实现：`beam_search`、图片/音频输入、`audio`/`modalities`、`n>1`、`rknn3_session_run_async`。
+- **Anthropic / Responses 的富输入会被降级**：`image`/`document` 块替换成 `[media omitted]`，
+  Anthropic 的 `citations`、`server_tool_use`、`cache_control`，Responses 的内置工具（web_search 等）
+  都不支持。思考块（`thinking` / Responses 的 `reasoning` item）会按原样重新送进模型，
+  这是 KV 槽位续接能对上的前提。
 - **KV 能不能复用，取决于续接点**：策略（默认 / RECURRENT / NORMAL）本身不是杠杆，三种策略的
   prefill/decode 差异在噪声内；`--kv-n-keep 2048` 起不来（HEALTH_FAIL）。真正的关键是续接点必须在
   镜像末尾，而且不要每轮重设 chat template / 工具 / grammar（细节见 §3.2）。
@@ -341,12 +435,12 @@ journalctl -u rk1828-spark -f
 | 项 | 值 | 理由 |
 |---|---|---|
 | 模型档位 | `Spark-X2.6-4B-73728-kvi4` | ctx 73728 ≥ 64K，KV int4；卡常驻约 4903/5120 MB |
-| `THINKING` | `on` | 算术/推理留出集上命中明显更高（60 题 32 % vs 16 %）；只有"只输出代码"这类短任务该关（§4.1） |
+| `THINKING` | `on` | 算术/推理留出集上命中明显更高（60 题 32 % vs 16 %）。"只输出代码"这类短任务要不要关，等 §4.1 那张表重测后再定 |
 | `EFFORT_INJECT` | `on` | 与官方模板逐字一致；实测关掉不会提高精度（20 % vs 24 %），只省 51 token |
 | `TEMP / TOP_K / TOP_P` | `1.0 / 0 / 0.95` | 模型厂商 `generation_config.json` 的推荐值 |
 | `REPEAT_PENALTY / FREQ / PRESENCE` | `1.0 / 0.0 / 0.0` | 不加任何重复惩罚：代码里合法的重复结构会被误伤 |
 | `MAX_NEW / MAX_NEW_CAP` | `0 / 0` | 输出长度不限制，靠 EOS / 上下文窗口 / 请求超时收尾 |
-| `EXTRA_ARGS` | `--reasoning-format deepseek` | 思考和正式回答分开，Agent 只消费 `content` |
+| `EXTRA_ARGS` | `--reasoning-format deepseek` | 思考和正式回答分开，Agent 只消费 `content`。这已经是服务端默认，写在这里只是显式声明；要旧行为填 `none` |
 | `KV_SLOTS / KV_SLOT_DIR` | `4 / /run/rk1828-kv` | 4 个内存镜像；64K×4 约 9.6 GB，tmpfs 给 11G |
 | `KV_SLOT_TMPFS_SIZE` | `11G` | `start.sh` 负责挂载；失败退回磁盘 |
 | `KV_SLOT_MAX_IMAGE_MB / TOTAL_MB` | `2560 / 10240` | 单槽和总量上限，超了按 LRU 丢镜像 |
@@ -360,3 +454,27 @@ journalctl -u rk1828-spark -f
 - Agent 多轮：`role:"tool"` 的消息会渲染成 Spark 的 `<|Tool|>` 轮；assistant 历史里的 `tool_calls`
   会回填成 `<tool_call>…<arg_key>…</arg_key><arg_value>…</arg_value>` 形态。
 - 超长上下文别指望并发：单 session 串行，38k token 的 prefill 要 70 s，期间其他请求都在队列里。
+
+### 7.1 Agent 框架那边的配置（OpenAI 兼容 profile）
+
+自研服务的可发现性写在 `/v1/models` 的 `capabilities` / `supported_parameters` 和 `/props` 里。
+如果框架需要手填兼容开关（例如 DeepSeek Harness / pi-ai 那类 `openai-completions` profile），
+这张表是本服务的真实行为：
+
+| 开关 | 本服务 | 说明 |
+|---|---|---|
+| `thinkingFormat` | `deepseek` | 思考走 `message.reasoning_content` / `delta.reasoning_content`。填 `none` 时思考标记会留在 `content` 里 |
+| `supportsReasoningEffort` | 是 | 认 `none` / `minimal`（关思考）与 `low` / `high`（开思考并写进 system） |
+| `chatTemplateKwargs` | 是 | `thinking` / `enable_thinking` / `thinking_effort_inject` / `thinking_grammar` |
+| `thinkingTokenBudgetField` | 否 | 模型没有"思考长度"这一档，只有开/关 |
+| `maxTokensField` | 两个都认 | `max_tokens`、`max_completion_tokens`（`n_predict` / `max_new_tokens` 也认；`-1` = 不限制） |
+| `supportsUsageInStreaming` | 是 | 需要 `stream_options.include_usage:true`，最后一块 `choices: []` + `usage` |
+| `supportsFinishReason` | 是 | 每个流式响应都有 `stop` / `length` / `tool_calls` |
+| `supportsDeveloperRole` | 是 | `developer` 等同 `system` |
+| `requiresToolResultName` | 否 | `role:"tool"` 只需要 `tool_call_id`，`name` 可省 |
+| `requiresAssistantAfterToolResult` | 否 | 工具结果后可以直接跟 user 消息；连续的多个工具结果会并成一个 `<|Tool|>` 轮 |
+| `requiresReasoningContentOnAssistantMessages` | **建议开** | 回放上一轮 assistant 时把 `reasoning_content` 一起带回来，KV 槽位才能续接；不带就退回冷启动（结果仍正确，只是慢） |
+| `supportsStrictMode` / `supportsStore` / `cacheControlFormat` | 接收但忽略 | 服务端不做对应机制，传了不报错也不生效 |
+
+配好之后可以先跑 `tools/agent_check.py`（思考开着 + 流式 + 两轮工具调用）和
+`tools/slot_think_check.py`（思考回放 + KV 续接），两个都过了再接框架。

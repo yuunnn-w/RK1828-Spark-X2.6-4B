@@ -52,13 +52,14 @@ static void set_sock_timeout(int fd, int send_sec, int recv_sec) {
 static std::string cors_headers() {
   return "Access-Control-Allow-Origin: *\r\n"
          "Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\n"
-         "Access-Control-Allow-Headers: authorization, content-type, x-api-key\r\n"
+         "Access-Control-Allow-Headers: authorization, content-type, x-api-key, anthropic-version, anthropic-beta\r\n"
          "Access-Control-Max-Age: 86400\r\n";
 }
 
 class SocketWriter : public ResponseWriter {
  public:
-  SocketWriter(int fd, bool keep_alive) : m_fd(fd), m_keep_alive(keep_alive) {}
+  SocketWriter(int fd, bool keep_alive, const std::string& server)
+      : m_fd(fd), m_keep_alive(keep_alive), m_server(server) {}
 
   bool write_raw(const char* p, size_t n) {
     while (n > 0) {
@@ -80,6 +81,7 @@ class SocketWriter : public ResponseWriter {
     std::string h = "HTTP/1.1 " + std::to_string(status) + " " + status_text(status) + "\r\n";
     h += "Content-Type: " + ctype + "\r\n";
     h += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    h += "Server: " + m_server + "\r\n";
     h += cors_headers();
     if (status == 429) {
       h += "Retry-After: 2\r\n";
@@ -97,6 +99,7 @@ class SocketWriter : public ResponseWriter {
   void write_status_only(int status, const std::string& ctype) override {
     std::string h = "HTTP/1.1 " + std::to_string(status) + " " + status_text(status) + "\r\n";
     h += "Content-Type: " + ctype + "\r\n";
+    h += "Server: " + m_server + "\r\n";
     h += cors_headers();
     h += m_keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
     h += "\r\n";
@@ -109,6 +112,7 @@ class SocketWriter : public ResponseWriter {
     h += "Content-Type: text/event-stream; charset=utf-8\r\n";
     h += "Cache-Control: no-cache, no-transform\r\n";
     h += "X-Accel-Buffering: no\r\n";
+    h += "Server: " + m_server + "\r\n";
     h += "Access-Control-Allow-Origin: *\r\n";
     h += "Connection: close\r\n\r\n";
     m_keep_alive = false;
@@ -117,6 +121,11 @@ class SocketWriter : public ResponseWriter {
 
   bool write_sse_data(const std::string& payload) override {
     std::string s = "data: " + payload + "\n\n";
+    return write_raw(s.data(), s.size());
+  }
+
+  bool write_sse_event(const std::string& event, const std::string& payload) override {
+    std::string s = "event: " + event + "\ndata: " + payload + "\n\n";
     return write_raw(s.data(), s.size());
   }
 
@@ -132,6 +141,7 @@ class SocketWriter : public ResponseWriter {
   int m_fd;
   bool m_alive = true;
   bool m_keep_alive;
+  std::string m_server;
 };
 
 HttpServer::HttpServer() : m_listen_fd(-1), m_running(false), m_stop_requested(false), m_active(0), m_total(0) {}
@@ -222,7 +232,8 @@ void HttpServer::accept_loop() {
     if (m_active.load() >= m_opt.max_connections) {
       const char* body = "{\"error\":{\"code\":503,\"message\":\"too many concurrent connections\","
                          "\"type\":\"server_overloaded\"}}";
-      std::string r = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: " +
+      std::string r = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n" +
+                      std::string("Server: ") + m_opt.server_name + "\r\nContent-Length: " +
                       std::to_string(strlen(body)) + "\r\nConnection: close\r\n\r\n";
       r += body;
       ssize_t sent = write(cfd, r.data(), r.size());
@@ -267,7 +278,7 @@ void HttpServer::handle_conn(int fd, const std::string& peer) {
       }
       buf.append(tmp, (size_t)n);
       if (buf.size() > (size_t)m_opt.max_header_bytes) {
-        SocketWriter w(fd, false);
+        SocketWriter w(fd, false, m_opt.server_name);
         w.write_full(431, "{\"error\":{\"code\":431,\"message\":\"headers too large\"}}", "application/json");
         goto done;
       }
@@ -284,7 +295,7 @@ void HttpServer::handle_conn(int fd, const std::string& peer) {
     size_t sp1 = line.find(' ');
     size_t sp2 = line.find(' ', sp1 + 1);
     if (sp1 == std::string::npos || sp2 == std::string::npos) {
-      SocketWriter w(fd, false);
+      SocketWriter w(fd, false, m_opt.server_name);
       w.write_full(400, "{\"error\":{\"code\":400,\"message\":\"malformed request line\"}}", "application/json");
       goto done;
     }
@@ -342,7 +353,7 @@ void HttpServer::handle_conn(int fd, const std::string& peer) {
     std::string te = req.headers.count("transfer-encoding") ? lower_str(req.headers["transfer-encoding"]) : "";
     bool chunked = te.find("chunked") != std::string::npos;
     if (!chunked && (clen < 0 || clen > (long)m_opt.max_body_bytes)) {
-      SocketWriter w(fd, false);
+      SocketWriter w(fd, false, m_opt.server_name);
       w.write_full(413, "{\"error\":{\"code\":413,\"message\":\"request body too large\"}}", "application/json");
       goto done;
     }
@@ -438,7 +449,7 @@ void HttpServer::handle_conn(int fd, const std::string& peer) {
         buf.erase(0, 2);
       }
       if (fail) {
-        SocketWriter w(fd, false);
+        SocketWriter w(fd, false, m_opt.server_name);
         w.write_full(400, "{\"error\":{\"code\":400,\"message\":\"malformed chunked request body\"}}",
                      "application/json");
         goto done;
@@ -458,7 +469,7 @@ void HttpServer::handle_conn(int fd, const std::string& peer) {
       buf.erase(0, (size_t)clen);
     }
 
-    SocketWriter w(fd, keep_alive);
+    SocketWriter w(fd, keep_alive, m_opt.server_name);
     try {
       m_handler(req, w);
     } catch (const std::exception& e) {
