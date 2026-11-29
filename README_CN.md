@@ -109,11 +109,13 @@ KV_SLOTS=4 KV_SLOT_DIR=/run/rk1828-kv KV_SLOT_TMPFS_SIZE=11G
 # 熔断误伤时：EXTRA_ARGS="... --ngram-ban-at 6 --loop-max-occurrences 4"，或 --fuse-off
 ```
 
-三条实测经验（详见 `docs/benchmarks.md`）：
+四条实测经验（详见 `docs/benchmarks.md`）：
 
 - **要精度就显式传 `temperature: 0`**：同一批题上贪心比厂商采样高约 8 个百分点。
 - **"只输出代码"这类短任务关掉思考**：用 `reasoning_effort: "none"` 或 `thinking: false`。
   thinking 开着时，模型有时会把任务复述一遍就收尾，代码根本不出现。
+- **开放性闲聊（人格、"给一句要发出去的话"）会在思考段里绕圈**：服务端仍会给正文，但那圈要烧掉
+  500–1000 个思考 token。用 `thinking_budget` 封顶（300 能把同一条从约 21 s 压到约 8 s），或者这类轮次关思考。
 - **不要关 `--system-in-prompt`**：RKNN3 的 `set_chat_template` 不吃 `system_prompt`，走那条路
   客户端的 system 会被静默丢掉（`tools/sysprobe.py` 可复现：修复前 1/6，修复后 6/6）。
   Agent 的 system 里装的是指令和工具说明，丢了就是隐性失效。
@@ -133,8 +135,10 @@ KV_SLOTS=4 KV_SLOT_DIR=/run/rk1828-kv KV_SLOT_TMPFS_SIZE=11G
   **未实现**：`beam_search`、图片/音频输入、`audio`/`modalities`、`rknn3_session_run_async` 重叠取样。
   Anthropic 的 `image`/`document` 块和 Responses 的内置工具会降级成占位文本或不支持。
 - **上下文长度是转换时写死的**：运行时只会把过长的请求夹回模型编译值，不会变长。
-- 两个模型侧行为，不是服务缺陷但会影响体验：`thinking on` + 短预算时可能"只复述不作答"；
-  选择题答错时可能输出重复字母（如 `AAAAA`）。
+- 两个模型侧行为，不是服务缺陷但会影响体验：`thinking on` 时可能"只复述不作答"；
+  选择题答错时可能输出重复字母（如 `AAAAA`）。前一种服务端已经不再交回空正文——思考段即将
+  没闭合就结束时补上结束标记，让这一轮有答案段（`docs/server.md` §4.3）；但白花掉的思考 token
+  还是模型造成的，在意时延就用 `thinking_budget` 封顶。
 - 29.8 % 的正确率是**这颗 4B 模型本身**在数学/推理难题上的水平，不是部署损失：权重 int4 已证明
   近乎无损，剩下的差距属于模型能力。
 

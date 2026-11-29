@@ -1,5 +1,78 @@
 # Changelog
 
+## v1.2.2 — 2026-11-30
+
+聊天/Agent 客户端上最刺眼的一个失效：开着思考时服务端交回一条 `content` 为空、`finish_reason=stop`
+的轮次。查下来是三件事叠在一起，分开修：模型在思考段里反复写候选句（模型行为，不动它）；我们的
+n-gram 熔断把这种风格复用误判成循环、在 700 token 左右强行收尾（判据错了，修）；以及服务端没有任何
+机制保证"这一轮至少有答案段"（补一层只在出错时起作用的兜底）。
+
+### 修复
+
+- **n-gram 熔断把风格复用当循环**。审计（`tools/fuse_audit.py`）：那几条空正文的请求里，文本级长块
+  检测一次都没触发（`usage.degeneration_loop=0`），触发的是 token 级 n-gram 计数（`degeneration_veto=7`，
+  到 `--veto-limit` 就强制收尾）；而全文里被原样重复的最长片段只有四五个字的语气短语，出现位置相距
+  50–450 字节——分散复用，不是连着复读。判据改成"较长的片段被原样重复"：`--ngram-len` 默认 8 → 32，
+  `--ngram-ban-at` 默认 3 → 2。真循环仍然拦得住（对照见 `tools/repeat_probe.py`，`docs/testing.md` 有它那条用例）。
+- **思考段没闭合就收尾 → `content` 空串**。思考结束标记在这张词表里是单个 token（id 4，
+  `tools/gguf_token_id.py` 可复核），采样器直接补得出来。这一轮还在思考段里却即将结束时，把"结束"
+  换成"补一个思考结束标记"，让模型进入答案段。四种触发：模型自己选 EOS、复读判定要停、思考段到达
+  `thinking_budget`、客户端的 `max_tokens` 快被思考段吃光（再不想就得整段预算都是 reasoning）。
+  每请求最多补一次；客户端断开、命中 `stop` 串、墙钟超时不补。补标记只对会拆出正文的请求做：
+  `reasoning_format=none` 与 `/v1/completions` 要的是模型原始文本。生成是否从思考段开始由
+  `compose_spark()` 导出的 `gen_in_thinking` 判定（`/v1/completions` 用 prompt 结尾判定），不猜参数。
+- **复读检测会拿思考段的复述截断正文**。过"思考段 → 答案段"边界时，周期 / n-gram / 连续片段 / 长块
+  四种检测的计数按新的一段重新起算（`m_gen` 与 `m_out` 本身不清空，日志和 `logprobs` 要按完整序列
+  对齐）。此前实测出现过正文只剩半句。
+- **`chat_template_kwargs.reasoning_effort` 之前不生效**：文档写着认（`docs/chat_template.md` §4），
+  代码里只读顶层和 `extra_body`。现在两处都读，并接受官方模板里那个变量的本名 `thinking_effort` 作别名。
+
+### 新增
+
+- `--force-answer-close on|off`（默认 on）与请求级 `chat_template_kwargs.force_answer_close: false`：
+  关掉即旧行为（这种轮次只有 `reasoning_content`）。
+- `thinking_budget`（顶层或 `chat_template_kwargs`）与 `--thinking-budget N`（默认 0=不设上限）：
+  思考段 token 上限，到量强制进入答案段。Anthropic 的 `thinking.budget_tokens` 现在真正映射到它。
+- 可观测：`usage.thinking_tokens`、`usage.forced_answer_close`；`/props` 的 `thinking_guard`
+  （含解析到的 `close_token_id`）；`/v1/models` 的 `meta.sampling_defaults`；日志每请求
+  `thinktok=… forceclose=…`。
+- 探针：`tools/answer_matrix.py`（空正文回归，7 种配置，`--raw` 看模型原始文本，不达标退出码 1）、
+  `tools/fuse_audit.py`（熔断判准：把重复片段分成"连续重复 / 分散复用"）、
+  `tools/gguf_token_id.py`（标记是否为单 token、是否在停止符里）。
+- `tools/protocol_check.py` 加两项（27 → 29）：`thinking_budget cap`、`/props` 断言 `thinking_guard`；
+  `tools/token_count_check.py` 支持 `--base`（原先写死 127.0.0.1，只能在卡端跑）。
+
+### 没改的东西
+
+- 采样默认值仍然是模型厂商 `generation_config.json` 的推荐（`temp 1.0 / top_p 0.95 / top_k 关闭 / 无惩罚`）。
+  温度、`top_k` 与这个循环的关系有实测（`docs/server.md` §4.3 两张表），但那是模型行为：按用途调
+  `--temp` 或请求级 `temperature`，不靠改默认值换掉厂商契约。
+- 兜底不改模型怎么选 token：它只在"这一轮即将没有正文"时补一个标记。表 1 里两次
+  `forced_answer_close` 没出现，就是模型自己收尾、服务端完全没参与的路径。
+- 判据修正会改变生成轨迹（这正是修它的目的）：被禁的 token 集合变了，所以不再有半句被砍掉的正文，
+  也不再有 700 token 处的强行收尾。同一份 prompt 走 `--raw`（不补标记）时 6 次里 5 次由模型自己
+  走完思考并作答；旧判据下同样的对照组 10 次只有 3 次有正文，其中一次正文被截成 21 字的半句。
+
+### 验收状态（这一版发布时）
+
+已在**最终二进制**上跑过并通过：`token_count_check`（干净状态与混合流量之后都是 7/7 `diff=+0`）、
+`fuse_audit`（不再误判：`guard=False veto=0 loop=0`）、`agent_check --thinking on`、
+`slot_think_check`（第二轮 `prefix=1601`）。
+
+在**同一套代码的前一个构建**上通过、最终二进制上没重跑的（最后两处改动只影响 prompt 计数标定，
+不影响生成路径，但仍应补跑）：`protocol_check` 29 项、`answer_matrix` 客户端路径 6/6 有正文、
+`repeat_probe` 真循环回归 28 行。补跑时被测试客户端自己的 600 s 超时打断——服务端仍在为已经放弃的
+客户端生成（见下面的待办），卡温也到了 46 °C。下一轮从 `tools/protocol_check.py --slots on` 与
+`tools/answer_matrix.py --runs 1 --max-tokens 600` 接着跑。
+
+发布时发现的两个待办（不在这一版改）：
+
+- **非流式请求的客户端断开不会被感知**：客户端放弃后卡还在继续生成（日志里出现过 7277 / 5028 token
+  的"没人接收"的生成，最长一条 6 分钟）。llama.cpp 在这种情况下会 abort。修法要么在生成过程中探测
+  连接是否被对端关闭，要么在部署里设 `--max-new-tokens-cap`。
+- `docs/server.md` §4.3 的两张表里，`top_k 20` 一行的结论（截断候选不能避免绕圈）样本只有 1–2 次，
+  换温度/换任务前应重跑。
+
 ## v1.2.1 — 2026-11-29
 
 把 token 计数做成精确的：`input_tokens` / `count_tokens` / 超窗 400 的判断，

@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 # token 计数口径的一致性探针：估算端点必须等于真实 usage.prompt_tokens。
+# 用法: python3 tools/token_count_check.py [--base http://127.0.0.1:8080]
+import argparse
 import json
 import sys
 import urllib.request
 
-BASE = "http://127.0.0.1:8080"
+_ap = argparse.ArgumentParser()
+_ap.add_argument("--base", default="http://127.0.0.1:8080")
+BASE = _ap.parse_args().base
 TOOLS = [{"type": "function", "function": {"name": "get_weather", "description": "weather",
                                           "parameters": {"type": "object",
                                                         "properties": {"city": {"type": "string"}}}}}]

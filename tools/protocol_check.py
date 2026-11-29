@@ -13,7 +13,8 @@ content=null、tool_choice=required、stop 句中截断、未知 response_format
 usage 尾块 choices=[]、/v1/responses（流式+非流式）、/v1/completions 流式、/v1/embeddings、思考分离
 （reasoning_content 与 content 都不带思考标记）、Anthropic /v1/messages（非流式、
 tool_use + tool_result 回放、流式事件顺序、thinking 块）、token 计数
-（/v1/messages/count_tokens 与 /v1/chat/completions/input_tokens）、/props、多轮 KV 槽位续接。
+（/v1/messages/count_tokens 与 /v1/chat/completions/input_tokens）、/props、
+thinking_budget 的强制闭合、`chat_template_kwargs` 里的思考档位别名、多轮 KV 槽位续接。
 """
 import argparse
 import http.client
@@ -685,7 +686,10 @@ def main():
         assert d.get("model_alias"), "missing model_alias"
         assert d.get("n_ctx", 0) > 0, "missing n_ctx"
         assert d.get("default_generation_settings", {}).get("params"), "missing default_generation_settings"
-        ok("props", "n_ctx=%s slots=%s" % (d["n_ctx"], d.get("total_slots")))
+        tg = d.get("thinking_guard") or {}
+        assert "force_answer_close" in tg, "missing thinking_guard"
+        assert tg.get("close_token_id", -1) >= 0, "thinking close token not in vocab: %r" % (tg,)
+        ok("props", "n_ctx=%s slots=%s close_token=%s" % (d["n_ctx"], d.get("total_slots"), tg["close_token_id"]))
     except Exception as e:
         bad("props", "%s %s %s" % (st, e, body[:160]))
 
@@ -753,6 +757,41 @@ def main():
             ok("KV slot off baseline", "prefix=%r" % (prefix,))
         else:
             bad("KV slot off baseline", "prefix should be 0, got %r" % (prefix,))
+
+    # 21) thinking_budget：思考段到量就闭合，并且仍能给出正文
+    b = base_chat(thinking=True)
+    b["messages"].append({"role": "user", "content": "用一句话说明什么是幂等性。"})
+    b["max_tokens"] = 900
+    b["thinking_budget"] = 64
+    st, body = c.post("/v1/chat/completions", b)
+    try:
+        d = json.loads(body)
+        msg = d["choices"][0]["message"]
+        u = d.get("usage") or {}
+        assert "thinking_tokens" in u, "usage has no thinking_tokens"
+        assert u["thinking_tokens"] <= 64, "thinking ran past the budget: %s" % u["thinking_tokens"]
+        t = msg.get("content") or ""
+        assert t, "empty content even with a thinking budget"
+        assert THINK_CLOSE not in t and THINK_OPEN not in t, "think tag leaked into content"
+        ok("thinking_budget cap", "thinking_tokens=%s forced=%s content=%d chars"
+           % (u["thinking_tokens"], u.get("forced_answer_close", 0), len(t)))
+    except Exception as e:
+        bad("thinking_budget cap", "%s %s" % (st, str(e)[:160]))
+
+    # 22) chat_template_kwargs 里的档位别名：reasoning_effort / thinking_effort 必须真的关掉思考
+    b = base_chat(thinking=True)
+    b["messages"].append({"role": "user", "content": "Reply with the single word: pong"})
+    b["max_tokens"] = 64
+    b["chat_template_kwargs"] = {"reasoning_effort": "none"}
+    st, body = c.post("/v1/chat/completions", b)
+    try:
+        d = json.loads(body)
+        msg = d["choices"][0]["message"]
+        assert not (msg.get("reasoning_content") or ""), "thinking still on with reasoning_effort=none"
+        assert "pong" in (msg.get("content") or "").lower(), "no answer: %r" % (msg.get("content"),)
+        ok("effort alias in chat_template_kwargs", "thinking turned off as asked")
+    except Exception as e:
+        bad("effort alias in chat_template_kwargs", "%s %s" % (st, str(e)[:160]))
 
     record["turns"] = turns
     record["prefix"] = prefix

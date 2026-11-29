@@ -105,6 +105,10 @@ struct AppConfig {
   // thinking 开启时用 structural_tag 强制"思考段 + 结束标记 + 自由回答"这个形状。
   // 默认 off：1.2.0 的运行时不匹配 grammar 里的思考前缀，实测不能靠它消除空回答，见 docs/server.md 4.3。
   bool thinking_grammar = false;
+  // 思考段还没闭合这一轮就要结束时（模型选 EOS、复读熔断、思考预算到量），补一个思考结束标记，
+  // 让模型进入答案段。关掉它 = 旧行为：这一轮只有 reasoning_content，content 是空串。
+  bool force_answer_close = true;
+  int thinking_budget = 0;   // 服务端默认的思考段 token 上限（0 = 不设上限；请求级 thinking_budget 覆盖）
   // /v1/embeddings：词嵌入均值池化（近似嵌入，非训练过的 embedding 模型）
   bool embeddings = true;
 };

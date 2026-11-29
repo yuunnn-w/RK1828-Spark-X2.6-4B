@@ -208,6 +208,7 @@ PromptParts compose_spark(const json& messages, bool thinking, const std::string
   }
 
   p.last_role = (turns.back().marker == SPK_TOOL) ? "tool" : "user";
+  p.gen_in_thinking = thinking && turns.back().marker != SPK_BOT;
   if (system_in_prompt) {
     // 实测（RKNN3 1.2.0 + Spark-X2.6）：set_chat_template 的 system_prompt 根本不进模型上下文
     // （往 system 里放独有信息模型读不到，prompt_tokens 也不计它），官方 multicard 示例同样

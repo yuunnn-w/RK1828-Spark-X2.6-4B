@@ -37,6 +37,15 @@ struct GenRequest {
   long  seed = -1;
 
   bool thinking = false;
+  // 这次生成是从思考段开始的（由提示词组装层判定，不是猜 thinking 参数）。为真时引擎跟踪
+  // 思考段/答案段的边界，过边界就把复读检测重新起算——否则思考段里攒下的复述会把刚开头的
+  // 正文直接截断（实测只剩半句）。
+  bool thinking_channel = false;
+  // 在跟踪到边界的前提下，还要"这一轮还在思考段里却即将结束时补一个思考结束标记"，让模型进入
+  // 答案段。只对"客户端会消费 content"的请求置位（思考分离开着）；原始文本请求
+  // （reasoning_format=none、/v1/completions）不补，服务端不替模型写标记。
+  bool force_answer_close = false;
+  int thinking_budget = 0;  // >0：思考段最多这些 token，到量同样强制闭合（0 = 不设上限）
   std::string role;   // "user" 或 "tool"（runtime 需要它来判断这一轮是什么）
   bool use_runtime_sampler = false;  // true = 用 runtime 内置采样（不做熔断）
 
@@ -80,6 +89,8 @@ struct GenResult {
   int  veto_hits = 0;
   int  loop_hits = 0;      // 文本级长块复读检测命中次数
   bool degeneration_guard = false;  // 触发了复读熔断并强行收尾
+  bool answer_forced_close = false; // 思考段没闭合，服务端补了思考结束标记（否则这一轮没有正文）
+  long thinking_tokens = 0;         // 落在思考段里的生成 token 数
   bool client_gone = false;
   int  ret = 0;
   std::vector<std::vector<TokenProb> > logprobs;  // 每个生成 token 的 top-N
@@ -100,6 +111,9 @@ struct EngineConfig {
   uint32_t    core_mask = 0xff;
   int         max_context_len = 0;  // 0 = 用模型自带
   std::string logits_name = "logits_gathered";
+  // 思考结束标记的字面串（由调用方从模板常量传入）。引擎据此找到它的单 token id，
+  // 才能在"思考段还没闭合就要收尾"时补上这个标记，让模型进入答案段。留空 = 这条兜底不启用。
+  std::string think_close_tag;
   int         veto_period_max = 400;
   int         veto_limit = 6;
   int         penalty_window = 512;
@@ -107,8 +121,12 @@ struct EngineConfig {
   int         loop_check_min_bytes = 420;
   int         loop_check_stride_bytes = 64;
   int         loop_max_occurrences = 3;
-  int         ngram_len = 8;         // token 级 n-gram 复读检测窗口
-  int         ngram_ban_at = 3;      // 同一 n-gram 已出现这么多次就禁止续写
+  // token 级 n-gram 复读检测：判据是"一段足够长的文字被原样重复"，不是"某个短句式出现了很多次"。
+  // 窗口从 8 提到 32、次数从 3 降到 2 的原因是实测：开放性长文本里模型会反复复用四五个字的短语
+  // （人格腔调、"不对，再想想"这类自我修正），8-gram 出现 3 次很容易误判成循环并把整轮打断；
+  // 而真循环一定会重复较长的片段，32-gram 两次就能抓到。证据与复核见 docs/server.md §3 与 tools/fuse_audit.py。
+  int         ngram_len = 32;
+  int         ngram_ban_at = 2;      // 同一个 n-gram 闭合到这么多次就禁止续写
   int  kvcache_policy = -1;   // -1=不设置(用 runtime 默认)；0=RECURRENT 1=NORMAL 256=SAVE_CHECKPOINT
   long kv_n_keep = 0;         // RECURRENT 下保留的 cache 数（有 system prompt 时 runtime 会自行取用）
   long kv_n_keep_aligned = 0;
@@ -132,6 +150,7 @@ public:
   int  model_max_ctx() const { return m_max_ctx; }
   const std::string& model_type() const { return m_model_type; }
   int  vocab_size() const { return m_vocab_size; }
+  int  think_close_token_id() const { return m_think_close_id; }
   std::string token_piece(int id) const { return m_tokenizer ? m_tokenizer->TokenToPiece(id) : std::string(); }
 
   // 用真实词表统计一段文本的 token 数（主机侧，不上卡）；用于 prompt 预算与 KV 槽位前缀匹配
@@ -175,6 +194,24 @@ public:
 
   int sample_token(const float16* logits, int V);
   void update_bans();
+  // 这一轮还处在思考段里，但接下来就会没有正文了：四种情况成立就返回真（调用处已排除
+  // 答案段、没有可用标记、客户端断开、命中 stop 串、墙钟超时）。
+  bool think_should_close(int tok) const;
+  bool is_eos_token(int tok) const {
+    if (tok == m_eos_id) {
+      return true;
+    }
+    for (int i = 0; i < m_vocab.n_special_eos_id; ++i) {
+      if (tok == m_vocab.special_eos_id[i]) {
+        return true;
+      }
+    }
+    return false;
+  }
+  // 从词表里找思考结束标记的 token id（必须是单 token，否则补不出来）
+  void resolve_control_tokens();
+  // 思考段 -> 答案段的边界：复读检测的状态在这里重新起算
+  void enter_answer_channel(bool forced);
   uint64_t gram_hash(int candidate) const;
   void note_text(const std::string& piece);
   // 用 runtime 报的权威 prompt 长度反推它补上的部分（见 prompt_estimate）
@@ -211,6 +248,7 @@ public:
   int m_kv_align = 32;
   int m_eos_id = 1;
   int m_linefeed_id = -1;
+  int m_think_close_id = -1;  // 思考结束标记的 token id；-1 = 词表里没有单 token 形态，兜底不启用
   bool m_ready = false;
   std::string m_model_type;
 
@@ -220,6 +258,7 @@ public:
   TextSink* m_sink = NULL;
   std::vector<int32_t> m_hist;   // prompt + 已生成
   std::vector<int32_t> m_gen;    // 仅已生成
+  size_t m_gen_base = 0;         // 复读检测只看 m_gen 的这一段之后（进入答案段时重置）
   std::vector<int32_t> m_banned;
   std::unordered_map<uint64_t, int> m_ng;   // 本次生成里 n-gram 出现次数
   std::vector<int16_t> m_cnt;
@@ -232,6 +271,11 @@ public:
   bool m_deadline_hit = false;
   bool m_stop_hit = false;
   bool m_eos_emitted = false;  // 采样器自己选中了 EOS（区分"自然收尾"与"被 max_new_tokens 截断"）
+  // 思考段/答案段边界（每请求）：生成开始时模型处在哪个通道，由 prompt 的生成引导决定
+  bool m_think_open = false;
+  bool m_answer_forced = false;  // 本次已经补过一次思考结束标记，不再补第二次
+  long m_think_tokens = 0;
+  size_t m_loop_base = 0;        // 复读检测从 m_out 的这个位置起算（进入答案段时重置）
   int m_veto_hits = 0;
   int m_loop_hits = 0;
   size_t m_next_loop_check = 0;

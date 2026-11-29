@@ -113,12 +113,15 @@ EXTRA_ARGS="--reasoning-format deepseek"      # separate reasoning from the answ
 KV_SLOTS=4 KV_SLOT_DIR=/run/rk1828-kv KV_SLOT_TMPFS_SIZE=11G
 ```
 
-Three measured rules of thumb:
+Four measured rules of thumb:
 
 - For accuracy-critical calls, **pass `temperature: 0`** — greedy beat the vendor sampling defaults by
   about 8 points on the same items.
 - For "output code only" tasks, **turn thinking off** (`reasoning_effort: "none"` or `thinking: false`).
   With thinking on the model sometimes restates the task in the answer channel and stops without code.
+- For open-ended chat (personas, "say one line in character"), the model loops in the thinking channel at
+  the vendor sampling defaults. The server still returns an answer, but the loop burns 500–1000 thinking
+  tokens: cap it with `thinking_budget` (300 took the same turn from ~21 s to ~8 s) or turn thinking off.
 - **Do not turn `--system-in-prompt` off**: RKNN3's `set_chat_template()` ignores `system_prompt`, so the
   old path silently drops client system messages (`tools/sysprobe.py`: 1/6 before the fix, 6/6 after).
   In agent workloads the system turn carries instructions and tool specs — losing it fails silently.
@@ -139,8 +142,11 @@ Three measured rules of thumb:
   **Not implemented**: `beam_search`, image/audio input, `audio`/`modalities`, async overlap sampling.
   Anthropic `image`/`document` blocks and Responses built-in tools degrade to placeholder text.
 - Context length is fixed at conversion time; longer requests are clamped, not extended.
-- Two model-side behaviours, not server defects: with thinking on and a short budget the model may restate
-  the task and stop; on some multiple-choice questions it may emit repeated letters (`AAAAA`).
+- Two model-side behaviours, not server defects: with thinking on the model may restate the task and stop;
+  on some multiple-choice questions it may emit repeated letters (`AAAAA`). The server no longer hands back
+  an empty answer for the first one — if the thinking channel is about to end unclosed it supplies the
+  closing token so the turn gets an answer channel (`docs/server.md` §4.3), but the wasted thinking tokens
+  are still the model's doing: cap them with `thinking_budget` if latency matters.
 - 29.8 % accuracy is what this 4B model does on hard math/reasoning items. Weight int4 was shown to be
   near-lossless, so the gap is model capability, not deployment loss.
 

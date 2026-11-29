@@ -7,6 +7,12 @@
 先跑哪个：想确认服务正常，用 `protocol_check.py`；想压一压，用 `run_stress_suite.sh`；
 想查某个具体行为（复读、长上下文、工具、思考通道），直接找表里对应的脚本。
 
+改了采样判据或思考通道，按这个顺序跑（缺一条就可能只看到半边）：
+`repeat_probe.py`（真循环必须仍然被拦住）→ `fuse_audit.py`（正常的风格复用不该被拦）→
+`answer_matrix.py`（"交不出正文"必须为 0，`--raw` 用来确认模型本身的行为没变）→
+`protocol_check.py --slots on` → `agent_check.py --thinking on` → `slot_think_check.py` →
+`token_count_check.py`。
+
 | 脚本 | 查什么 | 关键参数 |
 |---|---|---|
 | `run_stress_suite.sh` | **一键全套**：先跑复读专项，再跑十一阶段压力，前后各拍一次卡状态并抓 journal 错误 | 无（内部固定）；产物 `stress_report.json`、`repeat_probe.json` |
@@ -24,10 +30,13 @@
 | `thinking_grammar_probe.py` | "思考段必须闭合"grammar 的对照：同一道 fib 题在 grammar on / off / 加硬性 `json_schema` 三种情况下的输出（结论见 `docs/server.md` 4.3） | `--base`、`--out` |
 | `sysprobe.py` | **system 消息有没有真的进模型**：往 system/developer 轮埋暗号、只向 user 轮提问（判 `HIT=n/6`，含一条 user 轮对照）。修复 `--system-in-prompt` 前后分别是 6/6 与 1/6 | `--base http://<host>:8080` |
 | `feat_probe.py` | 新增 OpenAI 特性（`logit_bias`、`top_logprobs`、`reasoning_effort`、429 + `Retry-After`） | — |
-| `protocol_check.py` | **对外协议验收（27 项）**：流式 tool_calls 增量、`content=null`、`tool_choice=required`、`stop` 句中截断、未知 `response_format` 400（含错误体形状）、chunked、CORS、`/v1/responses`（流式含 `reasoning` 事件）、`/v1/completions` 流式、`/v1/embeddings`、思考分离（`reasoning_content` / `content` 都不漏出思考标记）、Anthropic `/v1/messages`（非流式、`tool_use` + `tool_result` 回放、流式事件顺序与流式 `tool_use`、`thinking` 块、`stop_sequences`、错误体形状）、`count_tokens` 与 `input_tokens`（并要求它们等于真实 `usage.prompt_tokens`）、`/props`、多轮 KV 槽位 | `--base`、`--slots on|off`、`--save`、`--compare a.json b.json` |
-| `token_count_check.py` | **token 计数口径**：七种 prompt 形状（普通、长 system、多轮、带工具、开思考、工具+思考、中文）逐个比较 `input_tokens` 估算与真实 `usage.prompt_tokens`，要求 `diff=+0`；顺带打印 `/props` 里的当前口径 | — |
+| `protocol_check.py` | **对外协议验收（29 项）**：流式 tool_calls 增量、`content=null`、`tool_choice=required`、`stop` 句中截断、未知 `response_format` 400（含错误体形状）、chunked、CORS、`/v1/responses`（流式含 `reasoning` 事件）、`/v1/completions` 流式、`/v1/embeddings`、思考分离（`reasoning_content` / `content` 都不漏出思考标记）、Anthropic `/v1/messages`（非流式、`tool_use` + `tool_result` 回放、流式事件顺序与流式 `tool_use`、`thinking` 块、`stop_sequences`、错误体形状）、`count_tokens` 与 `input_tokens`（并要求它们等于真实 `usage.prompt_tokens`）、`/props`（含 `thinking_guard`）、`thinking_budget` 的强制闭合、`chat_template_kwargs.{reasoning_effort,thinking_effort}` 档位别名、多轮 KV 槽位 | `--base`、`--slots on|off`、`--save`、`--compare a.json b.json` |
+| `answer_matrix.py` | **"交不出正文"的回归**：同一份中文人格 prompt 跑 7 种配置 × N 次。默认走客户端路径（思考分离），看 `content` 是否有正文、`usage.thinking_tokens` / `forced_answer_close`；加 `--raw` 走 `reasoning_format=none`，直接看模型原始文本里有没有思考结束标记（用来区分"模型没写答案段"和"服务端切掉了"，也用来确认兜底没改动正常收尾的请求）。`--min-answer-rate`（默认 1.0）不达标就退出码 1 | `--base`、`--runs`、`--raw`、`--out` |
+| `gguf_token_id.py` | 查 `tokenizer.gguf` 里某个标记是不是单个 token（思考结束标记 = id 4，`token_type=USER_DEFINED`，不是停止符）——服务端的思考段兜底依赖这一条 | `tools/gguf_token_id.py <tokenizer.gguf> "</think>"` |
+| `token_count_check.py` | **token 计数口径**：七种 prompt 形状（普通、长 system、多轮、带工具、开思考、工具+思考、中文）逐个比较 `input_tokens` 估算与真实 `usage.prompt_tokens`，要求 `diff=+0`；顺带打印 `/props` 里的当前口径 | `--base` |
 | `agent_check.py` | **Agent 端到端**：思考开着 + 流式，两轮工具调用（要 `tool_calls`、参数可解析，再回放 `tool_result` 看第二轮是否用上结果） | `--base`、`--thinking on|off` |
 | `slot_think_check.py` | 思考开着时的 **KV 槽位续接**：把上一轮的 `reasoning_content` 原样回放，第二轮必须命中槽位（`kv_prefix_tokens > 0`）且不丢上下文；再对照"不回放 reasoning"的冷启动 | `--base` |
+| `fuse_audit.py` | 熔断判得准不准（与 `repeat_probe.py` 相对）：抓一段真实的退化输出，把重复出现的片段按"连续重复 / 分散复用"分类，并读 `usage.degeneration_veto` / `degeneration_loop` 看是哪一层触发的。短句式反复出现不算循环 | `--base`、`--samples`、`--temperature`、`--save-dir` |
 | `reasoning_probe.py` | 思考通道专项：thinking on/off × 非流式/流式 × 完整/截断，检查 `reasoning_content` 与 SSE 每行 UTF-8 | `--base` |
 | `perf_probe.py` / `timing_probe.py` / `mt_sweep.py` | prefill/decode 吞吐与"是否存在每请求固定开销"的定量判定 | — |
 | `fib_probe.py` | 同一道"只输出代码"的题在 6 种推理配置下的对照（结论见 `docs/benchmarks.md`） | — |

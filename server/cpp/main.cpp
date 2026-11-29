@@ -81,7 +81,8 @@ static void print_usage(const char* prog) {
       "  --max-queue N           排队上限，超出返回 429（默认 64）\n"
       "  --veto-limit N          复读熔断触发上限（默认 6）\n"
       "  --veto-period-max N     token 级周期熔断的最大周期（默认 400，0=关闭）\n"
-      "  --ngram-len N --ngram-ban-at N   token 级 n-gram 熔断（默认 8 / 出现 3 次即禁止）\n"
+      "  --ngram-len N --ngram-ban-at N   token 级 n-gram 熔断（默认 32 / 重复 2 次即禁止）：\n"
+      "                          判据是较长的片段被原样重复，不是短句式反复出现\n"
       "  --loop-max-occurrences N         文本级长块熔断（默认 3，0=关闭）\n"
       "  --fuse-off              关掉全部三层熔断（只靠 EOS / 上下文窗口 / 墙钟超时收尾）\n"
       "  --reasoning-format deepseek|none|auto  思考内容放 message.reasoning_content、正文放 content\n"
@@ -103,6 +104,11 @@ static void print_usage(const char* prog) {
       "  --thinking-grammar on|off  思考开启时用 structural_tag 强制'思考段 -> 结束标记 -> 自由回答'\n"
       "                          （默认 off：1.2.0 运行时不匹配思考前缀，实测无效，见 docs/server.md 4.3）。\n"
       "                          请求级可用 chat_template_kwargs.thinking_grammar 覆盖\n"
+      "  --force-answer-close on|off  思考段没闭合就要收尾时（模型选 EOS / 复读熔断 / 思考预算到量），\n"
+      "                          补一个思考结束标记让模型进答案段（默认 on）。off = 旧行为：\n"
+      "                          这种轮次只有 reasoning_content，content 是空串\n"
+      "  --thinking-budget N     思考段默认 token 上限（默认 0=不设上限）。到量强制进入答案段；\n"
+      "                          请求级 thinking_budget / Anthropic thinking.budget_tokens 覆盖本值\n"
       "  --embeddings on|off     /v1/embeddings（词嵌入均值池化；默认 on）\n"
       "  --device-id ID          指定卡（默认第一张）\n"
       "  --kvcache-dir DIR       /v1/kvcache/* 的默认目录（默认 /run/rknn3/kvcache）\n"
@@ -181,6 +187,8 @@ int main(int argc, char** argv) {
     else if (a == "--stream-tools") { g_cfg.stream_tool_parse = (v == "on" || v == "1" || v == "true"); ++i; }
     else if (a == "--tool-grammar") { g_cfg.tool_grammar = (v == "on" || v == "1" || v == "true"); ++i; }
     else if (a == "--thinking-grammar") { g_cfg.thinking_grammar = (v == "on" || v == "1" || v == "true"); ++i; }
+    else if (a == "--force-answer-close") { g_cfg.force_answer_close = (v == "on" || v == "1" || v == "true"); ++i; }
+    else if (a == "--thinking-budget") { g_cfg.thinking_budget = atoi(v.c_str()); ++i; }
     else if (a == "--embeddings") { g_cfg.embeddings = (v == "on" || v == "1" || v == "true"); ++i; }
     else if (a == "--params-file") {
       if (v.empty()) {
@@ -252,6 +260,12 @@ int main(int argc, char** argv) {
   if (g_cfg.reasoning_format != "deepseek" && g_cfg.reasoning_format != "none") {
     LOGF("--reasoning-format 只接受 deepseek|none|auto，收到 '%s'，按 deepseek 处理", g_cfg.reasoning_format.c_str());
     g_cfg.reasoning_format = "deepseek";
+  }
+  // 思考段兜底要往词表里找思考结束标记的 token；引擎层不引用模板常量，由这里传进去。
+  // 是否真的启用由每个请求决定（只有会拆出正文的请求才开），见 endpoints.cpp 的 force_answer_close。
+  g_cfg.eng.think_close_tag = TAG_THINK_CLOSE;
+  if (g_cfg.thinking_budget < 0) {
+    g_cfg.thinking_budget = 0;
   }
   if (print_config_only) {
     print_effective_config();

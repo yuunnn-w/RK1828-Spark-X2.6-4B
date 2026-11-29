@@ -18,6 +18,8 @@ struct PromptParts {
   std::string postfix;     // 生成引导（system_in_prompt=off 时）
   std::string text;        // 本轮文本（多轮历史已串在里面）
   std::string last_role;   // 最后一轮的角色（user/assistant/tool）
+  // 生成是从哪一段开始的：true = 末尾接的是思考开标记（模型先写思考，后写正文）
+  bool gen_in_thinking = false;
   bool ok = true;
   std::string err;
 };

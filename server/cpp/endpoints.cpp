@@ -181,6 +181,14 @@ static bool prepare_chat(const json& body, bool force_split, PreparedChat& pc, i
     split = (f == "deepseek" || f == "auto");
   }
   pc.split_reason = (force_split || split) && pc.cp.thinking;
+  // 生成从思考段开始就要跟踪边界：过"思考段 -> 答案段"时复读检测重新起算，否则思考段里的
+  // 复述会把刚开头的正文截断。补不补思考结束标记是另一件事，只对会拆出正文的请求做。
+  gr.thinking_channel = pc.pp.gen_in_thinking;
+  gr.force_answer_close = g_cfg.force_answer_close && pc.split_reason && gr.thinking_channel;
+  if (pc.cp.force_answer_close >= 0) {
+    gr.force_answer_close = gr.force_answer_close && (pc.cp.force_answer_close == 1);
+  }
+  gr.thinking_budget = (pc.cp.thinking_budget >= 0) ? pc.cp.thinking_budget : g_cfg.thinking_budget;
   pc.streaming = pc.cp.stream;
   pc.id = rand_id();
   return true;
@@ -211,6 +219,12 @@ static json chat_usage(const GenResult& res, const SlotPlan& plan, long t0) {
   }
   if (res.degeneration_guard) {
     usage["degeneration_guard"] = 1;
+  }
+  if (res.thinking_tokens > 0) {
+    usage["thinking_tokens"] = res.thinking_tokens;
+  }
+  if (res.answer_forced_close) {
+    usage["forced_answer_close"] = 1;  // 这一段正文是服务端把思考通道强制闭合后才有的
   }
   return usage;
 }
@@ -324,9 +338,9 @@ static void do_chat(const HttpRequest& rq, ResponseWriter& w) {
     g_m.record((double)((long)getCurrentTimeUs() - t0) / 1000.0, res.prompt_tokens, res.completion_tokens, ok,
                res.degeneration_guard, res.veto_hits, true, parser.tool_count() > 0);
     LOGF("REQ %ld stream prompt=%ld completion=%ld finish=%s prefill=%.1fms decode=%.1fms slot=%d reused=%ld "
-         "tools=%d ret=%d",
+         "tools=%d ret=%d thinktok=%ld forceclose=%d",
          rid, res.prompt_tokens, res.completion_tokens, finish.c_str(), res.prefill_ms, res.decode_ms, plan.slot,
-         res.reused_tokens, parser.tool_count(), ret);
+         res.reused_tokens, parser.tool_count(), ret, res.thinking_tokens, (int)res.answer_forced_close);
     if (!ok) {
       ordered_json e;
       e["error"]["message"] = "inference failed ret=" + std::to_string(ret);
@@ -350,9 +364,10 @@ static void do_chat(const HttpRequest& rq, ResponseWriter& w) {
   json usage = chat_usage(res, plan, t0);
   g_m.record((double)((long)getCurrentTimeUs() - t0) / 1000.0, res.prompt_tokens, res.completion_tokens, ok,
              res.degeneration_guard, res.veto_hits, false, !acc.calls.empty());
-  LOGF("REQ %ld json prompt=%ld completion=%ld finish=%s prefill=%.1fms decode=%.1fms slot=%d reused=%ld tools=%d ret=%d",
+  LOGF("REQ %ld json prompt=%ld completion=%ld finish=%s prefill=%.1fms decode=%.1fms slot=%d reused=%ld tools=%d "
+       "ret=%d thinktok=%ld forceclose=%d",
        rid, res.prompt_tokens, res.completion_tokens, res.finish_reason.c_str(), res.prefill_ms, res.decode_ms,
-       plan.slot, res.reused_tokens, (int)acc.calls.size(), ret);
+       plan.slot, res.reused_tokens, (int)acc.calls.size(), ret, res.thinking_tokens, (int)res.answer_forced_close);
 
   if (!ok) {
     err_json(w, 500, "inference failed ret=" + std::to_string(ret), "server_error", "");
@@ -470,6 +485,12 @@ static void do_completions(const HttpRequest& rq, ResponseWriter& w) {
   gr.prompt_prefix.clear();
   gr.prompt_postfix.clear();
   gr.text = prompt;
+  // 客户端自己拼的 prompt 以思考开标记结尾 = 这次生成从思考段开始：跟踪思考/答案边界（只保证
+  // 不拿思考段的复述去截断正文），不替模型补标记。
+  {
+    size_t tl = strlen(TAG_THINK_OPEN);
+    gr.thinking_channel = prompt.size() >= tl && prompt.compare(prompt.size() - tl, tl, TAG_THINK_OPEN) == 0;
+  }
   apply_gen_params(cp, gr);
   gr.use_grammar = cp.use_grammar;
   gr.grammar_str = cp.grammar_str;
@@ -575,8 +596,9 @@ void warm_prompt_accounting() {
                                          {"parameters", json{{"type", "object"},
                                                              {"properties", json::object()}}}}}});
   static const int order[4][2] = {{0, 0}, {0, 1}, {1, 0}, {1, 1}};  // thinking, tools
-  // 两轮：runtime 只在第二次及以后的生成里才补出自己的那套模板，只跑一轮学不到 thinking off 那两档。
-  for (int pass = 0; pass < 2; ++pass) {
+  // 三轮：runtime 的默认模板要到第二次生成之后才补上（第一轮 4 个请求都拿到"没有包裹"的样本，
+  // 第二轮第一个请求有时还没生效），多跑一轮让四种组合都拿到规范样本。每个请求只生成 1 token。
+  for (int pass = 0; pass < 3; ++pass) {
   for (int i = 0; i < 4; ++i) {
     bool th = order[i][0] == 1, tl = order[i][1] == 1;
     json body = json::object();
@@ -600,6 +622,7 @@ void warm_prompt_accounting() {
     StreamParser parser(nh, pc.split_reason, pc.cp.use_tools);
     GenResult res;
     SlotPlan plan;
+    pc.gr.force_answer_close = false;  // 预热只要一次完整生成，别额外补思考结束标记
     int ret = run_core(pc.pp, pc.gr, parser, res, plan);
     if (ret != RKNN3_SUCCESS) {
       LOGF("prompt accounting warmup failed ret=%d（预算检查会退回主机计数）", ret);
@@ -646,7 +669,7 @@ static void do_models(ResponseWriter& w, const std::string& req_id) {
       {"messages", "model", "stream", "stream_options", "max_tokens", "max_completion_tokens", "temperature", "top_p",
        "top_k", "stop", "seed", "frequency_penalty", "presence_penalty", "repeat_penalty", "logprobs", "top_logprobs",
        "logit_bias", "tools", "tool_choice", "parallel_tool_calls", "response_format", "reasoning_effort", "thinking",
-       "chat_template_kwargs"});
+       "thinking_budget", "chat_template_kwargs"});
   ordered_json meta;
   meta["server_version"] = SPARK_SERVER_VERSION;
   meta["model_type"] = g_engine.model_type();
@@ -671,6 +694,8 @@ static void do_models(ResponseWriter& w, const std::string& req_id) {
                                {"reasoning_format", g_cfg.reasoning_format},
                                {"thinking_effort_inject", g_cfg.thinking_effort_inject},
                                {"thinking_grammar", g_cfg.thinking_grammar},
+                               {"force_answer_close", g_cfg.force_answer_close},
+                               {"thinking_budget", g_cfg.thinking_budget},
                                {"system_in_prompt", g_cfg.system_in_prompt}};
   if (!g_cfg.reasoning_effort.empty()) {
     meta["sampling_defaults"]["reasoning_effort"] = g_cfg.reasoning_effort;
@@ -1338,6 +1363,10 @@ static void do_props(ResponseWriter& w) {
   p["endpoint_metrics"] = true;
   p["is_sleeping"] = false;
   p["kv_slots"] = g_cfg.kv_slots;
+  // 思考段兜底：force_answer_close = 收尾前要不要补思考结束标记；thinking_budget = 默认思考段上限
+  p["thinking_guard"] = ordered_json{{"force_answer_close", g_cfg.force_answer_close},
+                                     {"thinking_budget", g_cfg.thinking_budget},
+                                     {"close_token_id", g_engine.think_close_token_id()}};
   // token 计数口径：主机分词器 + runtime 补的模板标记（-1 = 还没标定过）
   {
     const char* names[4] = {"thinking_off_tools_off", "thinking_off_tools_on", "thinking_on_tools_off",

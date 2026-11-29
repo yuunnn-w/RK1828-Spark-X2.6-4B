@@ -23,6 +23,8 @@ struct ChatParams {
   std::string effort;
   int inject_effort = -1;  // -1 = 用服务端配置；0/1 = 请求级覆盖官方 thinking_effort 注入
   int thinking_grammar = -1;  // -1 = 用服务端配置；0/1 = 请求级覆盖"思考段必须闭合"的 grammar
+  int thinking_budget = -1;   // -1 = 用服务端配置；>=0 = 思考段 token 上限，到量强制进入答案段
+  int force_answer_close = -1;  // -1 = 用服务端配置；0/1 = 请求级覆盖"收尾前补思考结束标记"
   int top_logprobs = 0;
   std::vector<int32_t> lb_ids;
   std::vector<float> lb_vals;

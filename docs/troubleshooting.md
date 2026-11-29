@@ -151,3 +151,31 @@ user 对照）。`--system-in-prompt off` 保留作对照（旧行为）。详�
    `state: prefill=... reuse=...`。
 5. 槽位默认 `--kv-slot-min-tokens 1024`，短于这个长度的会话不建镜像；测试时可用
    `--kv-slot-min-tokens 16` 配合长 system prompt 复现。
+
+## 14. 开着思考却只有一段 reasoning，`content` 是空串
+
+现象（AstrBot / 聊天客户端最常见）：中文人格或开放题，思考开着，`finish_reason=stop`，
+`reasoning_content` 里是"比如……不对，再想想……"这种自我否定的循环，`content` 是空串；
+把思考关掉，`content` 里全是计划独白。同一个请求换大模型正常。
+
+先分清是哪种：用 `reasoning_format=none` 让服务端不拆通道，`content` 就是模型的原始解码文本
+（`tools/answer_probe.py`、`tools/answer_matrix.py --raw` 都走这条路）。
+
+- 原始文本里有思考结束标记 → 服务端切分的问题（历史上真出过：标记常量被写成普通单词，见 `docs/server.md` §4.4）；
+- 原始文本里没有结束标记 → 模型从没进答案段。后者是这台设备上开放性任务的真实失效模式。
+
+服务端从 v1.2.2 起默认兜底：这一轮还在思考段里却即将结束时（模型选 EOS、复读熔断判定要停、
+思考段到达 `thinking_budget`），采样器补一个思考结束标记，让模型进入答案段。机制、开关、
+代价与实测数据见 `docs/server.md` §4.3。排查线上是否触发过，看服务日志每请求的
+`thinktok=… forceclose=…`，或看 `usage.thinking_tokens` / `usage.forced_answer_close`。
+
+要注意的三点：
+
+1. 兜底只保证"这一轮有答案段"，不保证正文质量。被强行打断的思考链后面的正文仍然由模型决定。
+2. 它不改变模型本来正常收尾的请求：`temperature 0` 下同一份 prompt 的原始文本逐字节不变
+   （`tools/answer_matrix.py --raw` 可复核）。想看模型原始行为就 `--force-answer-close off`。
+3. 采样默认值是模型厂商的推荐（`temp 1.0 / top_p 0.95 / top_k 关闭`），没有因为这个问题改动。
+   修复前的实测（`--raw`，服务端不介入时）：这份人格 prompt 在 `temp 1.0/0.6` 下 4/4 绕圈、
+   `temp 0` 下 2/2 正常收尾；把候选截断到 `top_k 20` 也不解决。也就是说这是模型行为，
+   按用途自己调 `--temp` 或请求级 `temperature`，不要用改默认值的方式偷偷换掉厂商契约。
+   兜底上线后同一组 12/12 都有正文（`docs/server.md` §4.3 两张表）。

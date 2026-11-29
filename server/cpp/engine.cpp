@@ -226,6 +226,7 @@ int Engine::init(const EngineConfig& cfg) {
   }
   m_linefeed_id = m_vocab.linefeed_id;
   LOGN("vocab=%d eos=%d linefeed=%d", m_vocab_size, m_eos_id, m_linefeed_id);
+  resolve_control_tokens();
 
   {
     struct stat st;
@@ -522,11 +523,76 @@ int Engine::cb_input(void* ud, rknn3_tensor* tensors, uint32_t n_tensors, LLMInp
   return 0;
 }
 
+// 思考结束标记在词表里必须是单个 token，采样器才补得出来；找不到就不启用这条兜底。
+void Engine::resolve_control_tokens() {
+  m_think_close_id = -1;
+  if (!m_tokenizer || m_cfg.think_close_tag.empty()) {
+    return;
+  }
+  for (int i = 0; i < m_vocab_size; ++i) {
+    if (m_tokenizer->TokenToPiece(i) == m_cfg.think_close_tag) {
+      m_think_close_id = i;
+      break;
+    }
+  }
+  LOGN("thinking close token id = %d", m_think_close_id);
+}
+
+// 进入答案段：思考段里攒下的复读状态在这里清掉。不清的话，刚开头的正文会被同一段思考的复读
+// 计数直接截断（实测出现过正文只剩半句）。
+void Engine::enter_answer_channel(bool forced) {
+  m_think_open = false;
+  m_gen_base = m_gen.size();  // m_gen 本身不清：日志和 logprobs 还要按完整生成序列对齐
+  m_ng.clear();
+  m_banned.clear();
+  m_veto_hits = 0;
+  m_last_piece.clear();
+  m_repeat_line_run = 0;
+  m_loop_base = m_out.size();
+  m_next_loop_check = m_loop_base + (size_t)m_cfg.loop_check_min_bytes;
+  if (forced) {
+    m_answer_forced = true;
+    if (m_res) {
+      m_res->answer_forced_close = true;
+    }
+  }
+}
+
+// 这一轮还处在思考段里，但接下来就会没有正文了：四种情况都按"补一个思考结束标记"处理。
+bool Engine::think_should_close(int tok) const {
+  // 1) 真循环被判要停。与其交出一段只有思考的轮次，不如让它进答案段。
+  if (m_force_stop) {
+    return true;
+  }
+  // 2) 模型自己在闭合之前就想结束（实测这类请求会直接选 EOS）。
+  if (tok >= 0 && is_eos_token(tok)) {
+    return true;
+  }
+  // 3) 思考段到了调用方给的长度上限。
+  if (m_req.thinking_budget > 0 && m_think_tokens >= (long)m_req.thinking_budget) {
+    return true;
+  }
+  // 4) 客户端的 max_tokens 快被思考段吃光：留出一点答案段，否则整段预算都花在 reasoning 上，
+  //    交付的仍然是一条空消息。
+  long cap = (long)m_req.max_new_tokens;
+  if (cap > 0) {
+    long reserve = std::min((long)48, std::max((long)8, cap / 8));
+    if (reserve * 2 > cap) {
+      reserve = cap / 2;  // 预算只有几个 token 时最多让出一半
+    }
+    if ((long)m_gen.size() >= cap - reserve) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void Engine::update_bans() {
   m_banned.clear();
   int n = (int)m_gen.size();
+  int base = (int)m_gen_base;  // 当前这一段（思考段 / 答案段）的起点
   for (int L = 1; L <= m_cfg.veto_period_max; ++L) {
-    if (3 * L > n) {
+    if (3 * L > n - base) {
       break;
     }
     bool ok = true;
@@ -757,7 +823,7 @@ int Engine::sample_token(const float16* logits, int V) {
 uint64_t Engine::gram_hash(int candidate) const {
   const int K = m_cfg.ngram_len;
   const int n = (int)m_gen.size();
-  const int start = (n > K - 1) ? n - (K - 1) : 0;
+  const int start = std::max((int)m_gen_base, n - (K - 1));
   uint64_t h = 0xcbf29ce484222325ULL;
   h = (h ^ (uint64_t)(uint32_t)K) * 0x100000001b3ULL;
   for (int i = start; i < n; ++i) {
@@ -770,50 +836,76 @@ uint64_t Engine::gram_hash(int candidate) const {
 int Engine::cb_sampling(void* ud, float16* logits, char* logits_name) {
   Engine* e = (Engine*)ud;
   (void)logits_name;
+  // 这一轮还处在思考段里，而客户端本来就该拿到正文：收尾之前先把思考通道闭合。
+  // 开放性任务上 Spark-X2.6-4B 会在思考段里反复写候选句，一直不写思考结束标记；这种轮次
+  // 要么模型自己选 EOS，要么被复读判定打断，交回来就是一条 content 为空、finish_reason=stop
+  // 的消息。现象、判据与数据见 docs/server.md §4.3。
+  const bool can_close = e->m_think_open && e->m_req.force_answer_close && !e->m_answer_forced &&
+                         e->m_think_close_id >= 0 && !e->m_client_gone && !e->m_stop_hit && !e->m_deadline_hit;
+  int tok = -1;
+  bool forced_close = false;
   if (e->m_force_stop || e->m_stop_hit || e->m_client_gone) {
-    e->m_force_stop = true;
-    return e->m_eos_id;
+    if (can_close) {
+      tok = e->m_think_close_id;
+      forced_close = true;
+      e->m_force_stop = false;
+    } else {
+      e->m_force_stop = true;
+      return e->m_eos_id;
+    }
   }
   if (e->m_deadline && now_us() > e->m_deadline) {
     e->m_force_stop = true;
     e->m_deadline_hit = true;
     return e->m_eos_id;
   }
-  e->update_bans();
-  int tok = e->sample_token(logits, e->m_vocab_size);
-  // n-gram 复读检测：候选 token 若会让某个已经出现多次的 n-gram 再次闭合，就禁掉重选。
-  // 这补上了周期检测的盲区——"措辞略变但整段复述"的复读没有固定周期，周期检测抓不到。
-  const bool ngram_on = (e->m_cfg.ngram_len > 1 && e->m_cfg.ngram_ban_at > 0 && !e->m_req.relax_guard);
-  for (int attempt = 0; ngram_on && attempt < 3; ++attempt) {
-    if (tok < 0) {
+  if (tok < 0) {
+    e->update_bans();
+    tok = e->sample_token(logits, e->m_vocab_size);
+    // n-gram 复读检测：候选 token 若会让一段已经原样出现过的较长片段再次闭合，就禁掉重选。
+    // 这补上了周期检测的盲区——"整段自我复述但措辞略变"没有固定周期，周期检测抓不到。
+    // 窗口长度就是判据：短句式反复出现不算循环（默认 32 token / 重复 2 次，理由见 engine.h）。
+    const bool ngram_on = (e->m_cfg.ngram_len > 1 && e->m_cfg.ngram_ban_at > 0 && !e->m_req.relax_guard);
+    for (int attempt = 0; ngram_on && attempt < 3; ++attempt) {
+      if (tok < 0) {
+        break;
+      }
+      uint64_t hh = e->gram_hash(tok);
+      std::unordered_map<uint64_t, int>::iterator it = e->m_ng.find(hh);
+      if (it != e->m_ng.end() && it->second >= e->m_cfg.ngram_ban_at) {
+        e->m_banned.push_back(tok);
+        ++e->m_veto_hits;
+        tok = e->sample_token(logits, e->m_vocab_size);
+        continue;
+      }
+      e->m_ng[hh] += 1;
       break;
     }
-    uint64_t hh = e->gram_hash(tok);
-    std::unordered_map<uint64_t, int>::iterator it = e->m_ng.find(hh);
-    if (it != e->m_ng.end() && it->second >= e->m_cfg.ngram_ban_at) {
-      e->m_banned.push_back(tok);
-      ++e->m_veto_hits;
-      tok = e->sample_token(logits, e->m_vocab_size);
-      continue;
+    if (tok < 0) {
+      e->m_force_stop = true;
+      return -1;
     }
-    e->m_ng[hh] += 1;
-    break;
-  }
-  if (tok < 0) {
-    e->m_force_stop = true;
-    return -1;
+    if (can_close && e->think_should_close(tok)) {
+      tok = e->m_think_close_id;
+      forced_close = true;
+      e->m_force_stop = false;
+      // 刚才那次采样记过一条 logprob，换了 token 要跟着换，否则 logprobs 与正文错位
+      if (e->m_req.want_logprobs && e->m_res && !e->m_res->logprobs.empty()) {
+        e->m_res->logprobs.back().assign(1, TokenProb{tok, 0.0f});
+      }
+    }
   }
   e->m_gen.push_back(tok);
   e->m_hist.push_back(tok);
-  if (tok == e->m_eos_id) {
-    e->m_eos_emitted = true;
-  } else {
-    for (int i = 0; i < e->m_vocab.n_special_eos_id; ++i) {
-      if (tok == e->m_vocab.special_eos_id[i]) {
-        e->m_eos_emitted = true;
-        break;
-      }
+  if (tok == e->m_think_close_id) {
+    if (e->m_think_open) {
+      e->enter_answer_channel(forced_close);
     }
+  } else if (e->m_think_open) {
+    ++e->m_think_tokens;
+  }
+  if (e->is_eos_token(tok)) {
+    e->m_eos_emitted = true;
   }
   if (e->m_first_token_t == 0) {
     e->m_first_token_t = now_us();
@@ -842,13 +934,15 @@ void Engine::note_text(const std::string& piece) {
   }
   // 长块复读检测：输出每增长若干字节就取一段尾部文本，看它在全文里出现了几次。
   // 典型失效模式是"整块自我复述"（周期上百 token），只靠 token 级周期检测容易漏。
+  // 统计范围从 m_loop_base 起算——进入答案段时这里重置，思考段的复述不该把正文截断。
   const size_t W = (size_t)m_cfg.loop_window_bytes;
   const int occ_limit = m_req.relax_guard ? m_cfg.loop_max_occurrences + 3 : m_cfg.loop_max_occurrences;
-  if (m_cfg.loop_max_occurrences > 0 && m_out.size() >= (size_t)m_cfg.loop_check_min_bytes &&
-      m_out.size() >= m_next_loop_check) {
+  size_t phase_len = m_out.size() >= m_loop_base ? m_out.size() - m_loop_base : 0;
+  if (m_cfg.loop_max_occurrences > 0 && phase_len >= (size_t)m_cfg.loop_check_min_bytes &&
+      phase_len >= W && m_out.size() >= m_next_loop_check) {
     std::string tail = m_out.substr(m_out.size() - W);
     int occ = 0;
-    for (size_t pos = 0; (pos = m_out.find(tail, pos)) != std::string::npos; pos += 1) {
+    for (size_t pos = m_loop_base; (pos = m_out.find(tail, pos)) != std::string::npos; pos += 1) {
       ++occ;
     }
     if (occ >= occ_limit) {
@@ -1054,6 +1148,11 @@ void Engine::calibrate_prompt(const GenRequest& req, long auth) {
   if (pos != std::string::npos && !req.text.empty()) {
     std::string pre = m_prompt_text.substr(0, pos);
     std::string post = m_prompt_text.substr(pos + req.text.size());
+    if (pre.empty() && post.empty()) {
+      // runtime 一点模板都没补：这是模板刚下发、还没生效的那次生成（启动预热的第一遍就是这种）。
+      // 它不能当样本，否则算出来的形状就是"没有包裹"，后面所有请求的估算都会少一截。
+      return;
+    }
     // runtime 除了这段组合还会单独编码一部分（与内容无关），一起记下来
     long shaped = (long)count_tokens(pre + req.text + post);
     long extra = auth - shaped;
@@ -1061,13 +1160,23 @@ void Engine::calibrate_prompt(const GenRequest& req, long auth) {
       extra = 0;
     }
     PromptShape& sh = m_shape[slot];
-    if (sh.pre != pre || sh.post != post || sh.extra != extra) {
+    if (!sh.known) {
       sh.pre = pre;
       sh.post = post;
       sh.extra = extra;
       sh.known = true;
       LOGN("prompt shape thinking=%d tools=%d pre=%zuB post=%zuB shaped=%ld extra=%ld runtime=%ld",
            (int)req.thinking, (int)req.use_tools, pre.size(), post.size(), shaped, extra, auth);
+    } else if (sh.pre != pre || sh.post != post) {
+      // 同一组 (thinking, tools) 出现两种形状：工具续接轮 runtime 补的前缀与聊天轮不同。
+      // 保留已标定的那份（它来自启动预热里的规范请求），否则后面所有普通请求的估算都会偏小。
+      LOGN("prompt shape thinking=%d tools=%d 与已标定形状不一致（本次 pre=%zuB/post=%zuB，已存 pre=%zuB/post=%zuB），"
+           "保留已标定的那份",
+           (int)req.thinking, (int)req.use_tools, pre.size(), post.size(), sh.pre.size(), sh.post.size());
+    } else if (sh.extra != extra) {
+      sh.extra = extra;
+      LOGN("prompt shape thinking=%d tools=%d extra=%ld runtime=%ld", (int)req.thinking, (int)req.use_tools, extra,
+           auth);
     }
     return;
   }
@@ -1157,6 +1266,7 @@ int Engine::generate(const GenRequest& req, GenResult& out, TextSink* sink) {
   m_sink = sink;
   m_hist.clear();
   m_gen.clear();
+  m_gen_base = 0;
   m_banned.clear();
   m_ng.clear();
   m_out.clear();
@@ -1184,6 +1294,12 @@ int Engine::generate(const GenRequest& req, GenResult& out, TextSink* sink) {
   m_force_stop = false;
   m_stop_hit = false;
   m_eos_emitted = false;
+  // 思考段状态：能确定生成从思考段开始就跟踪边界（复读检测按段重新起算）；
+  // 要不要补结束标记由 force_answer_close 决定
+  m_think_open = req.thinking_channel && m_think_close_id >= 0;
+  m_answer_forced = false;
+  m_think_tokens = 0;
+  m_loop_base = 0;
   m_deadline_hit = false;
   m_veto_hits = 0;
   m_loop_hits = 0;
@@ -1382,6 +1498,8 @@ int Engine::generate(const GenRequest& req, GenResult& out, TextSink* sink) {
   out.gen_tokens = m_gen;
   out.veto_hits = m_veto_hits;
   out.loop_hits = m_loop_hits;
+  out.thinking_tokens = m_think_tokens;
+  out.answer_forced_close = m_answer_forced;
   out.client_gone = m_client_gone;
 
   // finish_reason 判定：自定义采样器在线时，用"采样器是否自己选中了 EOS"来区分自然收尾与被

@@ -28,7 +28,7 @@ const char* const g_fingerprint = "fp_rk1828_spark_20261129";
 
 // 发版号只在这一处定义：Server 头、/props、/v1/models 的 meta 都读它。
 // 提示词模板变化时 g_fingerprint 的日期也要一起改，客户端靠它区分两套 prompt。
-const char* const SPARK_SERVER_VERSION = "1.2.1";
+const char* const SPARK_SERVER_VERSION = "1.2.2";
 
 AppConfig g_cfg;
 Engine g_engine;

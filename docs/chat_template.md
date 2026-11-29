@@ -88,6 +88,11 @@ thinking off、effort low）。剩下 3 处只差同一个有意偏差：末轮�
 `tools/protocol_check.py` 的 `reasoning split` 用例：它要求思考段与答案段都非空，
 并且两段里都不能出现思考标记。改这两个常量后必须重跑它。
 
+改这两个标记还有一条依赖：服务端的思考段兜底（`docs/server.md` §4.3）要在词表里找到思考结束标记的
+**单个 token** 才成立。引擎启动时会打 `thinking close token id = N`，解析不到就是 `-1`，
+这时兜底自动不启用、`/props` 的 `thinking_guard.close_token_id` 也会是 `-1`。
+换模型或换标记时用 `tools/gguf_token_id.py` 复核。
+
 ## 6. 自己写客户端时的最小可用拼法
 
 如果你不想用 `/v1/chat/completions` 而要走 `/v1/completions`（本服务端支持，`prompt` 原样送入、不做 chat 包装），

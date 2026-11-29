@@ -288,6 +288,17 @@ ChatParams parse_params(const json& body) {
         extra["reasoning_effort"].is_string()) {
       effort = extra["reasoning_effort"].get<std::string>();
     }
+    // chat_template_kwargs 里也认：官方模板里这个变量本身就叫 thinking_effort，照模板写的客户端应当走得通
+    if (effort.empty() && body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object()) {
+      const json& kt = body["chat_template_kwargs"];
+      const char* keys[2] = {"reasoning_effort", "thinking_effort"};
+      for (int i = 0; i < 2; ++i) {
+        if (kt.contains(keys[i]) && kt[keys[i]].is_string()) {
+          effort = kt[keys[i]].get<std::string>();
+          break;
+        }
+      }
+    }
     if (!effort.empty()) {
       c.thinking = !(effort == "none" || effort == "minimal");
       c.effort = effort;
@@ -312,6 +323,20 @@ ChatParams parse_params(const json& body) {
     if (k.contains("thinking_grammar")) {
       c.thinking_grammar = truthy(k["thinking_grammar"], true) ? 1 : 0;
     }
+    // 思考段 token 上限：到量由服务端补思考结束标记，进入答案段
+    if (k.contains("thinking_budget") && k["thinking_budget"].is_number()) {
+      c.thinking_budget = k["thinking_budget"].get<int>();
+    }
+    // 关掉"收尾前补思考结束标记"这条兜底（对照旧行为：content 会是空串）
+    if (k.contains("force_answer_close")) {
+      c.force_answer_close = truthy(k["force_answer_close"], true) ? 1 : 0;
+    }
+  }
+  if (body.contains("thinking_budget") && body["thinking_budget"].is_number()) {
+    c.thinking_budget = body["thinking_budget"].get<int>();
+  }
+  if (c.thinking_budget < 0) {
+    c.thinking_budget = -1;  // 负数按"未指定"处理
   }
   if (extra.is_object() && extra.contains("enable_thinking")) {
     c.thinking = truthy(extra["enable_thinking"], c.thinking);

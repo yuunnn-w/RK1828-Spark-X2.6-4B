@@ -136,7 +136,9 @@ KV 槽位的镜像放在内存盘里。`deploy/start.sh` 会检查 `KV_SLOT_DIR`
 - 概率与偏置：`logprobs`、`top_logprobs`、`logit_bias`（这三项只在非流式下给；
   `logit_bias` 的 key 只认 token id 的十进制字符串，不像 llama.cpp 那样接受 token 文本）
 - 工具与格式：`tools`、`tool_choice`、`parallel_tool_calls`、`response_format`
-- 思考控制：`reasoning_format`、`reasoning_effort`、`chat_template_kwargs.{thinking,enable_thinking,thinking_effort_inject}`
+- 思考控制：`reasoning_format`、`reasoning_effort`、`thinking_budget`、
+  `chat_template_kwargs.{thinking,enable_thinking,reasoning_effort,thinking_effort,thinking_effort_inject,thinking_budget,force_answer_close}`
+  （`thinking_effort` 是官方模板里那个变量的名字，作为 `reasoning_effort` 的别名接受）
 
 响应是 OpenAI 的形状：`id/object/created/model/choices[]/usage`。流式用 SSE（`data: {...}`，最后
 `data: [DONE]`），第一块带 `delta.role="assistant"`，结束块带 `finish_reason`，`include_usage` 时
@@ -148,6 +150,8 @@ KV 槽位的镜像放在内存盘里。`deploy/start.sh` 会检查 `KV_SLOT_DIR`
 - `length`：被 `max_tokens` 截断。
 - `tool_calls`：解析出了工具调用。
 - `error`：推理失败。
+- 思考段被服务端强制闭合（§4.3）之后正常收尾，仍然是 `stop`；这类轮次看
+  `usage.forced_answer_close` 与 `usage.thinking_tokens` 就能分辨。
 
 runtime 的 `n_decode_tokens` 和请求上限差一个（实测 `max_new_tokens=64` 它只报 63），所以判 `length`
 看的是"采样器有没有选 EOS"，不是比较 token 数。用 `--sampler runtime` 时没有采样回调，只能按 token 数判断。
@@ -231,7 +235,7 @@ runtime 的 `n_decode_tokens` 和请求上限差一个（实测 `max_new_tokens=
 | `tools[].{name,description,input_schema}` | OpenAI 形状的工具定义 |
 | `tool_choice` `auto/any/none/tool` | `auto` / `required` / 不出工具 / 指定函数名；`disable_parallel_tool_use` → `parallel_tool_calls:false` |
 | `max_tokens`、`temperature`、`top_p`、`top_k`、`stop_sequences`、`stream` | 同名参数 |
-| `thinking:{type:"enabled"/"disabled"}` | 开/关思考。`budget_tokens` 只是开关，模型没有思考长度档位 |
+| `thinking:{type:"enabled"/"disabled"}` | 开/关思考。`budget_tokens` 映射到 `thinking_budget`：思考段到这个 token 数就强制进入答案段（模型自己没有长度档位，上限是服务端兑现的） |
 
 响应：`content[]` 依次是 `thinking`（开思考时）、`text`、`tool_use`；`stop_reason` 取
 `end_turn` / `max_tokens` / `tool_use` / `stop_sequence`；`usage` 给 `input_tokens`、
@@ -321,7 +325,11 @@ runtime 又补了它自己那一份 —— 就是上表的 `pre` + `post` + 那 
 1. **周期熔断**：选 token 前检查已生成序列末尾有没有周期不超过 400 的三连块。有的话，
    把"延续这个周期的下一个 token"禁掉，改选次优。
 2. **换行连击**：连续 3 个以上换行 token，禁止继续选换行。
-3. **n-gram 熔断**：候选 token 如果会让某个已经出现 3 次以上的 8-gram 再次闭合，就禁掉并重采样（最多重试 3 次）。
+3. **n-gram 熔断**：候选 token 如果会让某个已经原样重复过的 **32-token 片段**再次闭合，就禁掉并重采样
+   （最多重试 3 次）。判据是"较长的片段被重复"，不是"某个短语出现了很多次"——小模型写长文本时
+   会反复复用四五个字的语气短语，那是风格不是循环（实测：8-gram/出现 3 次的旧判据在人格闲聊任务上
+   2/2 误判，把 600–770 token 的正常自我修正当成复读打断）。用 `tools/fuse_audit.py` 可以复核：
+   它把退化输出里重复出现的片段列出来，按"连续重复 / 分散复用"分类。
 4. **长块熔断**：输出每增长 64 字节，取尾部 120 字节在全文里数一数，出现 3 次以上就判定复读并强制收尾。
 5. **片段复读**：同一段文本连续重复 6 次以上也强制收尾。
 6. **次数上限**：熔断累计超过 `--veto-limit`（默认 6）就直接返回 EOS。
@@ -332,9 +340,20 @@ runtime 又补了它自己那一份 —— 就是上表的 `pre` + `post` + 那 
 可调参数：`--veto-period-max`、`--ngram-len`、`--ngram-ban-at`、`--loop-max-occurrences`、`--veto-limit`。
 `--fuse-off` 把三层熔断全关掉，只剩 EOS 和上下文窗口收尾。
 
-编码/Agent 场景提醒：第 3、4 层是"完全相同片段重复 N 次"的硬匹配，代码里重复的 `}`、导入行、
-样板代码理论上可能触发。如果误伤，先把 `--ngram-ban-at` 调到 6、`--loop-max-occurrences` 调到 4；
-还不满意再 `--fuse-off`。目前 392 题评测没有误伤记录（14 次熔断全部是真复读）。
+判准的边界要说清楚：真正需要拦的是"同一段话连着重复"，第 1、3、4、5 层都按这个标准设计——
+周期检测要求三连块相邻，n-gram 现在要求 32 个 token 的片段被重复，长块检测要求 120 字节的尾部重复。
+短句式、语气词、代码样板的反复出现不算循环。392 题评测里 14 次熔断都是真复读（那份评测是
+`temperature 0` 的选择题/数学题，风格复用少），但开放性长文本上旧的 8-gram 判据会误伤——
+两种情况都用 `tools/repeat_probe.py`（真循环必须被拦住）和 `tools/fuse_audit.py`（正常风格复用
+不该被拦）对着看，改判据后两个都要重跑。
+
+改完之后的 `repeat_probe.py`（2026-11-29，卡端本机）：`temperature 0` 的 24 组（12 条对抗 prompt ×
+思考开/关）与 `temp 0.8` 思考开的 4 组共 28 行，全部 `flag=ok`、`finish=stop`（没有一条撞到
+`max_tokens` 变成 `length`），交付文本里最长的连续周期片段 21 个字符。也就是说这些真循环靠的是
+周期与长块两层，把 n-gram 放宽到 32 token 之后仍然收敛；其中 1166 / 1584 token 的两行是题目本身
+要求重复（"把每一句重复 20 次"、"把笑话重复 40 次"），模型写完就自己停。`temp 0.8` 剩下的 20 组
+这一轮没跑完：卡温升到 45 °C 之后解码掉到约 8 tok/s，继续跑的收益不值那些时间，需要在高温环境下
+复测时按本节命令重跑。
 
 采样器也可以退回 runtime 内置实现（`--sampler runtime`），这时没有熔断，只用 llm_param 里的惩罚参数。
 
@@ -364,7 +383,8 @@ runtime 又补了它自己那一份 —— 就是上表的 `pre` + `post` + 那 
 所以"只复述不作答"不是注入文本造成的，而是 thinking on 下短任务的收尾行为。按任务选：
 数学/推理类开着思考更准（60 题 32 % vs 16 %），"只输出代码"类关掉明显更好。
 
-**这张表测于思考标记修正之前**（见 §4.4）。用修好的服务重跑同一道 fib 题：thinking on 三档预算仍然是
+**这张表测于思考标记修正之前**（见 §4.4），而且用的是旧的熔断判据（8-gram / 出现 3 次，现已改成
+32 / 2 次，见 §3）。用修好的服务重跑同一道 fib 题：thinking on 三档预算仍然是
 88 token 后直接 EOS、`content` 为空（与上表一致）；但 thinking off 这一行变了——同一个 prompt 现在生成
 139 token 的"用户要求…需要考虑 n 的范围…"式复述，没有出现 `def fib`。也就是说旧表里"关掉思考就命中"
 是错误后缀（`" response"`）带来的，不能作为建议引用。要给出新的推荐配置，需要按题集重测，
@@ -399,31 +419,114 @@ runtime 又补了它自己那一份 —— 就是上表的 `pre` + `post` + 那 
 推论：`--thinking-effort-inject`、`reasoning_effort` 这类"改 system 文本"的开关，只有在 `on` 模式下
 才可能真正落到模型看到的 token 序列上。
 
-### 4.3 "只思考不作答"，以及用 grammar 修它的尝试（结论：不成立）
+### 4.3 思考段没闭合就没有正文（现象、失败的尝试、以及现在的兜底）
 
-现象：思考开着时，模型有时不写思考结束标记就直接选 EOS。这时答案通道是空的，服务端只能把整段按思考内容
-放进 `reasoning_content`，`content` 返回空串。对 Agent 客户端来说，这是一条既没有正文也没有工具调用的轮次。
-这个行为和生成预算无关："1+1 等于几？只回答数字。"（`temperature 0`）在 `max_tokens=48` 时就给出空
-`content`；放宽到 900 / 不限制 / 2500，输出逐字节相同，说明不是预算不够。
+**现象**：开放性任务（长人格 system prompt、"给一句要发出去的话"）上，思考开着时模型会在思考段里
+反复写候选句再自我否定（"比如……不对，再想想……"），一直不写思考结束标记。这一轮被打断的方式
+有两种：模型自己选 EOS，或者服务端复读判定它在复述、强行收尾。两种都发生在思考段还没闭合的时候，
+于是这一轮从来没有答案段，服务端只能把整段放进 `reasoning_content`，`content` 交回空串，而
+`finish_reason` 仍是 `stop`。对客户端来说这是一条既没有正文也没有工具调用的轮次。
 
-试过的修法：thinking 开启时下发 `structural_tag`，要求"任意思考文本 → 思考结束标记 → 自由回答"。
-官方形式是 `sequence[ tag(begin 空, content any_text, end 思考结束标记), 分隔, 最终格式 ]`，
-见《RKNN3 SDK 开发指南》"thinking 内容 → thinking 结束/切换标记 → 最终答案"那一节。
-服务端开关是 `--thinking-grammar on|off`，请求级可用 `chat_template_kwargs.thinking_grammar` 覆盖。
+**"打断"多数是熔断误判，不是模型自愿结束**。审计（`tools/fuse_audit.py`，把退化输出里重复出现的片段
+按连续/分散分类）：那几条空正文的请求里文本级长块检测一次都没触发（`usage.degeneration_loop=0`），
+触发的是 token 级 n-gram 计数（`degeneration_veto=7` → 到 `--veto-limit` 强制收尾）；全文里被原样
+重复的最长片段只有四五个字的语气短语，出现位置相距 50–450 字节。那是小模型写风格文本的正常做法，
+不是循环。所以 §3 的判据改成了"较长的片段被原样重复"（`--ngram-len` 8 → 32、`--ngram-ban-at` 3 → 2）。
+改完之后再测，这类轮次不再被提前打断，走到的是模型自己的 EOS 或客户端的 `max_tokens`。
 
-实测结论：这条约束管不到思考段。语法引擎确实会屏蔽 EOS（服务端日志里能看到
-`rknn3_grammar_accept_callback: AcceptToken rejected token_id=1`），但只作用于最终格式段；
-给 fib 题再加硬性 `json_schema` 约束，结果仍然是一段纯思考后 EOS、没有 JSON。
-前三个对照可以用 `tools/thinking_grammar_probe.py` 重跑。
+**这跟生成预算无关**：`max_tokens` 3000→8000 结果一样；"1+1 等于几？只回答数字。"（`temperature 0`）
+在 `max_tokens=48` 时空 `content`，放宽到 900 / 不限制 / 2500，输出逐字节相同。也就是说模型不闭合
+跟预算多少没关系；但"客户端的预算被思考段整段吃掉、正文还是空"是一种真实的失效，所以服务端把这种
+情况也算进需要兜底的触发条件（见下）。
 
-**标记修正后重跑过一次**（`docs/server.md` §4.4）：之前那次实验里 grammar 要求的结束标记其实是
-`" response"` 这个不存在的字符串，所以"模型不认"是必然的。换成真正的思考结束标记后再跑，
-grammar on 与 off 的输出仍然逐字节相同（84 token，`content` 空），加硬性 `json_schema` 也没逼出答案。
-结论不变：这不是服务端拼接错误造成的，是模型 + 1.2.0 运行时的行为。
+**声明式的修法不成立**：thinking 开启时下发 `structural_tag`，要求"任意思考文本 → 思考结束标记 →
+自由回答"（官方形式见《RKNN3 SDK 开发指南》"thinking 内容 → thinking 结束/切换标记 → 最终答案"）。
+语法引擎确实会屏蔽 EOS（日志里能看到 `rknn3_grammar_accept_callback: AcceptToken rejected token_id=1`），
+但它管不到思考段：模型照样在思考段里复述到预算用尽，加硬性 `json_schema` 也逼不出答案。
+思考标记修正（§4.4）之后重跑过，结论不变。开关 `--thinking-grammar` 保留、默认 off，前三个对照可用
+`tools/thinking_grammar_probe.py` 重跑。
 
-所以这个开关默认关闭，代码留着等新的固件或运行时。眼下可用的两个办法：按任务关思考
-（`reasoning_effort:"none"`，效果见 §4.1），或者客户端收到空 `content` 且没有 `tool_calls` 时自己重试一次。
-服务端没有做自动重试——那会让一次请求变成两次生成，时长和 KV 槽位的行为都要重新设计，属于未决项。
+**服务端现在的兜底（采样层）**：思考结束标记在这张词表里是单个 token（id 4，可用 `tools/gguf_token_id.py`
+复核），采样器可以直接补出来。引擎按 token 跟踪当前处在哪个通道，在这一轮"还处在思考段里、马上就要
+结束"时把结束动作换成补一个思考结束标记，让模型进入答案段。四种触发：
+
+1. 模型自己选 EOS；
+2. 复读判定要停（真循环）；
+3. 思考段到达 `thinking_budget`；
+4. 客户端的 `max_tokens` 快被思考段吃光（留出 8–48 个 token 的答案段，最多让出一半）。
+
+每次请求最多补一次；客户端已断开、命中 `stop` 串、墙钟超时三种情况不补（补了也没有意义）。
+
+配套的第二处修复更该算 bug：过"思考段 → 答案段"这个边界时，复读检测的计数不清零，
+思考段里攒下的复述会把刚开头的正文直接截断（实测出现过正文只剩半句）。现在边界处按段重新起算
+（周期检测、n-gram、连续片段、长块检测都只看当前这一段），`m_gen` 本身不清空——日志和 `logprobs`
+还要按完整生成序列对齐。
+
+**边界**：补标记只作用于会拆出正文的请求。`reasoning_format=none` 与 `/v1/completions` 要的就是模型原始文本，
+服务端不替它补标记；但"过边界就把复读检测重新起算"这一半对所有从思考段开始的生成都生效——它不写任何
+token，只是不再拿思考段里的复述去截断已经开头的正文。生成是否从思考段开始，chat 链路用
+`compose_spark()` 导出的 `gen_in_thinking` 判定，`/v1/completions` 用 prompt 结尾是不是思考开标记判定，
+都不去猜 `thinking` 参数。
+
+**开关与观测**：
+
+| 位置 | 作用 |
+|---|---|
+| `--force-answer-close on\|off` | 总开关（默认 on）。off = 旧行为：这种轮次只有 `reasoning_content` |
+| `chat_template_kwargs.force_answer_close: false` | 请求级关掉 |
+| `thinking_budget: N`（顶层或 `chat_template_kwargs`）、`--thinking-budget N` | 思考段 token 上限，到量强制进入答案段。默认 0=不设上限 |
+| Anthropic `thinking.budget_tokens` | 映射到同一个上限（模型没有"思考长度"档位，但上限是服务端能兑现的语义） |
+| `usage.thinking_tokens` / `usage.forced_answer_close` | 这一段思考花了多少 token、正文是不是兜底出来的 |
+| `/props` 的 `thinking_guard` | 当前是否启用、思考结束标记解析到的 token id |
+| 日志每请求 `thinktok=… forceclose=…` | 线上统计兜底触发率 |
+
+**代价**：正文接在一段被强行结束的思考链后面，质量由模型决定，服务端只保证"这一轮有答案段"。
+实测数据在下面两张表里（`tools/answer_matrix.py`：同一份 330 字中文人格，要求一句可直接发出去的台词，
+`max_tokens=1500`，2026-11-29 卡端）。
+
+表 1 —— 客户端真实路径（思考分离开着，兜底默认开）：
+
+| 配置 | 拿到正文 | 兜底触发 | 思考 token | 正文 |
+|---|---|---|---|---|
+| 默认 `temp 1.0` | 是 | 是（`max_tokens` 快被吃光） | 1452 | 41 字 |
+| `temp 0.6` | 是 | 否（模型自己闭合） | 666 | 45 字 |
+| `temp 0` | 是 | 是（真循环被判要停） | 386 | 43 字 |
+| `temp 0.6` + 不注入 effort | 是 | 否 | 756 | 51 字 |
+| `temp 1.0` + `top_k 20` | 是 | 是（真循环被判要停） | 1335 | 44 字 |
+| `temp 1.0` + `thinking_budget 300` | 是 | 是（到量闭合） | 300 | 50 字 |
+| 思考关 `temp 0.4` | 是（整段是正文） | 不适用（没有思考段） | 0 | 746 字独白 |
+
+6/6 的"思考开"请求都有正文。其中两次模型完全自己收尾（兜底没触发），三次靠兜底，一次是
+`thinking_budget` 到量。补出来的正文仍然是这个人格的语气，例如默认温度那条：
+"欸，这说法得了吧，电子宠物，连点情绪都给不了，不给我放歌、不陪我闲聊，我可受不了。"
+
+表 2 —— `--raw`（`reasoning_format=none`，服务端不补标记 = 只看模型自己）：
+
+| 配置 | 原始文本 | 正文 |
+|---|---|---|
+| 默认 `temp 1.0` | 模型自己写了结束标记 | 55 字 |
+| `temp 0.6` | 同上 | 22 字 |
+| `temp 0` | 被真循环判定打断 | 无 |
+| `temp 0.6` + 不注入 effort | 自己闭合 | 28 字 |
+| `temp 1.0` + `top_k 20` | 直到 1499 token 才闭合 | 37 字（`finish=length`） |
+| `temp 1.0` + `thinking_budget 300` | 上限不生效（不补标记），990 token 后自己闭合 | 33 字 |
+
+对照旧的 8-gram 判据（同一套 prompt，服务端不介入时）：10 次里只有 3 次有正文，其中一次正文被
+截成 21 个字的半句；`temp 1.0` 与 `temp 0.6` 是 0/4。判据修正后同样的 6 次里 5 次是模型自己走完
+思考并作答的——**大部分"空正文"本来是我们自己打断出来的**。
+
+两点要分开看：
+
+- **兜底本身不改模型行为**：它只在"这一轮即将没有正文"时补一个标记。表 1 里两次 `forced=False`
+  就是证明：模型自己闭合的路径完全没被碰。
+- **判据修正会改变生成轨迹**（这是它的目的）：它改变了哪些 token 会被禁，所以同一条 prompt 的
+  token 序列可能不同——不再有半句被砍掉的正文，也不再在 700 token 处被打断。要说"逐字节不变"，
+  只有那种任何一层都没触发的请求才成立。
+- **`top_k` / 温度治不了这个**：表 2 里 `top_k 20` 那条一直到 1499 token 才闭合。在意时延就用
+  `thinking_budget`（表 1 最后一档把思考固定在 300 token）。
+
+采样侧的实测影响（`temperature`、`top_k` 与这个循环的关系）见上表和 §4.1。
+服务端仍然不做"整轮重来一次"的自动重试——那会把一次请求变成两次生成，时长和 KV 槽位的行为都要重新设计。
 
 ## 5. 常驻服务
 
@@ -468,9 +571,10 @@ journalctl -u rk1828-spark -f
   一段"已调用工具查询到…"的叙述，Agent 侧要自己校验。命中率最终由模型本身的工具遵循度决定。
 - `response_format` 走 runtime grammar（`json_object` → BUILTIN_JSON，`json_schema` → JSON_SCHEMA）。
   未知类型返回 400；思考模式下用 `structural_tag` 把思考段和约束段合成一份 grammar。
-- **grammar 只约束"最终格式"那一段，约束不了思考段**：思考开着时模型仍然可以在思考通道里直接选 EOS，
-  服务端只能回一条空 `content`。现象、尝试过程和证据见 §4.3 —— 这是模型与 1.2.0 运行时叠加出来的限制，
-  不是服务端加个开关能绕过的。
+- **grammar 只约束"最终格式"那一段，约束不了思考段**：思考开着时模型仍然可以在思考通道里直接选 EOS。
+  现象、尝试过程和证据见 §4.3 —— 这是模型与 1.2.0 运行时叠加出来的限制，不是服务端加个开关能绕过的。
+  服务端能做的是在采样层补一个思考结束标记（默认开，`--force-answer-close off` 可关），
+  让这一轮至少有答案段；它不改变模型本来正常收尾的那些请求。
 - 流式响应不能在同一条连接上 keep-alive（没有 Content-Length，只能靠关连接收尾）。
 - **ChatML 骨架在 prompt 里出现两次**：`--system-in-prompt on` 时我们自己写了完整一段（system 块、
   各轮标记、生成引导），runtime 收到带角色的输入后又补一份它自己的（实测 `pre` 132 B + `post` 70 B +
@@ -493,6 +597,8 @@ journalctl -u rk1828-spark -f
 | `REPEAT_PENALTY / FREQ / PRESENCE` | `1.0 / 0.0 / 0.0` | 不加任何重复惩罚：代码里合法的重复结构会被误伤 |
 | `MAX_NEW / MAX_NEW_CAP` | `0 / 0` | 输出长度不限制，靠 EOS / 上下文窗口 / 请求超时收尾 |
 | `EXTRA_ARGS` | `--reasoning-format deepseek` | 思考和正式回答分开，Agent 只消费 `content`。这已经是服务端默认，写在这里只是显式声明；要旧行为填 `none` |
+| 思考段兜底 | 默认开（`--force-answer-close on`） | 开放性任务上模型会在思考段绕圈到结束，不补这个标记这一轮就没有正文（§4.3）。要看模型原始行为才填 `off` |
+| `--thinking-budget` | 默认 0=不设上限；想控时延可填 512 | 思考段到量强制进入答案段；请求级 `thinking_budget` / Anthropic `thinking.budget_tokens` 覆盖它 |
 | `KV_SLOTS / KV_SLOT_DIR` | `4 / /run/rk1828-kv` | 4 个内存镜像；64K×4 约 9.6 GB，tmpfs 给 11G |
 | `KV_SLOT_TMPFS_SIZE` | `11G` | `start.sh` 负责挂载；失败退回磁盘 |
 | `KV_SLOT_MAX_IMAGE_MB / TOTAL_MB` | `2560 / 10240` | 单槽和总量上限，超了按 LRU 丢镜像 |

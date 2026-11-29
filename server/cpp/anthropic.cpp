@@ -212,6 +212,14 @@ bool anthropic_to_chat(const json& body, ordered_json& chat, std::string& err) {
       chat["thinking"] = false;
     } else if (t == "enabled") {
       chat["thinking"] = true;
+      // budget_tokens：模型没有"思考长度"档位，但服务端可以在思考段到量时补上结束标记，
+      // 语义上正好等于"思考不超过这些 token"。
+      if (body["thinking"].contains("budget_tokens") && body["thinking"]["budget_tokens"].is_number()) {
+        long bt = body["thinking"]["budget_tokens"].get<long>();
+        if (bt > 0) {
+          chat["thinking_budget"] = (bt > 1000000000L) ? 1000000000 : (int)bt;
+        }
+      }
     }
   }
 
