@@ -1,5 +1,38 @@
 # Changelog
 
+## v1.2.1 — 2026-11-29
+
+把 token 计数做成精确的：`input_tokens` / `count_tokens` / 超窗 400 的判断，
+与真实 `usage.prompt_tokens` 现在逐 token 相同。
+
+### 修复
+
+- **`input_tokens`、`/v1/messages/count_tokens`、上下文预算用的估算与真实值不一致**（实测偏小 39–108 token）。
+  原因是估算只数了服务端自己拼的文本，而 runtime 会把默认 system 块与生成引导另外补上再编码。
+  现在不再猜差值：每次生成后从 `tokenizer_callback` 里还原 runtime 实际编码的字符串形状
+  （`pre + 我们的文本 + post`，加上一段单独编码的 61 token），按 thinking × 是否带工具四种组合分别记下，
+  估算时拼同样的字符串再数一遍 —— 与 runtime 数的是同一个字符串。
+  服务启动时先用真实请求链路（`prepare_chat` → 槽位 → `generate`）跑 4 条 1 token 的小请求把口径标定好，
+  所以第一条真实请求就是准的；之后每条生成都会重新校正，形状变化会打日志。
+- **`usage.prompt_tokens` 的取值口径**：优先用 runtime 报的 `n_input_tokens`（槽位续接时加上卡上已缓存的
+  前缀），其次 `prefill+reuse`，最后才是 tokenizer 回调的最大值。原来以回调最大值为准，
+  而 runtime 会分几次调用它（先 system 块、再本轮文本），把其中一段当成整段会算错。
+
+### 新增
+
+- `GET /props` 的 `prompt_accounting`：当前标定出来的 `shape_pre_bytes_*` / `shape_post_bytes_*` /
+  `shape_extra_*` 与差值兜底 `overhead_*`，排查计数问题直接读这里。
+- `tools/token_count_check.py`：七种 prompt 形状（普通、长 system、多轮、带工具、开思考、
+  工具+思考、中文）逐个比较估算与真实值，要求 `diff=+0`。
+- `tools/protocol_check.py` 增加三项断言：`input_tokens == usage`、`count_tokens == usage`、
+  `thinking-on token count`（验收从 24 项变成 27 项）。
+
+### 已知代价（记进文档，未改）
+
+- runtime 补的那部分（132 B 前缀 + 70 B 生成引导 + 61 token 的默认 system 块）与我们自己写的 ChatML
+  重复了一遍，每轮白花这些 token。计数与预算已经把它算进去；要真正去掉需要改
+  `compose_spark()` 与 `set_chat_template` 的分工并重跑整套验证。
+
 ## v1.2.0 — 2026-11-29
 
 对着 llama.cpp 的 llama-server 把对外协议过了一遍，并修掉一个真 bug：思考通道的标记常量写错，

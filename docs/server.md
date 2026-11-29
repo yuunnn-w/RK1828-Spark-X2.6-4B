@@ -252,6 +252,53 @@ Claude Code 会在请求路径上加 `?beta=true`，服务端按路径匹配，�
 `cache_control` 显式缓存（缓存由 KV 槽位自己做，不需要客户端标记）、`pause_turn`/`refusal`
 停止类型、`/v1/messages` 的 `metadata` 只接收不使用。
 
+### 3.4 token 计数与上下文预算（口径只有一套）
+
+`usage.prompt_tokens` 的权威来源是 runtime：`rknn3_session_query_state` 报的 `n_input_tokens`
+（本次真正喂进去的 token 数），槽位续接时它只给本次新增的一段，所以再加上卡上已缓存的前缀。
+`tokenizer_callback` 只能当兜底 —— runtime 会分几次调用它（先 system 块、再本轮文本），
+取最大值会把其中一段当成整段。
+
+麻烦在于**请求开始之前**也要知道这个数：超窗要 400、`max_tokens` 要夹紧、
+`/v1/chat/completions/input_tokens` 与 `/v1/messages/count_tokens` 要回答、Anthropic 流式的
+`message_start.usage.input_tokens` 要在生成前给出。主机分词器只数得出自己写的那段文本，
+而 runtime 会另外补上它自己的那套 ChatML。实测到的组合（`GET /props` 的 `prompt_accounting`
+就把这些原样读出来）：
+
+| 部分 | 内容 | 实测 |
+|---|---|---|
+| `pre` | 我们文本之前的那段（runtime 自己的 system 轮与轮间标记） | 132 B |
+| `post` | `<｜end▁of▁sentence｜><｜start▁of▁sentence｜><|Bot|>`，开思考时再加思考开标记 | 70 B（关思考 71 B） |
+| 一次单独编码 | runtime 自己的默认 system 块 | 61 token |
+
+（全角 `｜` 与 U+2581，与模型 `chat_template` 里的写法相同。）
+
+所以记一个固定差值是错的。服务的做法是**还原组合形状**：`calibrate_prompt()` 从 tokenizer 回调里
+把 runtime 实际编码的字符串拆成 `pre + 我们送的文本 + post` 存下来（按 thinking / 是否带工具四种组合
+分别存），估算时把同样的 `pre`/`post` 拼到待估算的 prompt 上再数一遍 —— 与 runtime 数的是同一个字符串，
+因此逐 token 相同。`/props` 的 `prompt_accounting` 会把当前口径读出来：`shape_pre_bytes_*`、
+`shape_post_bytes_*`、`shape_extra_*` 就是上表三项（0 表示还没标定过），`overhead_*` 是
+形状还原不出来时的差值兜底（`-1` = 没有）。每次真实生成都会重新校一遍，形状变了就打一行
+`prompt shape … pre=…B post=…B shaped=… extra=… runtime=…` 日志。
+
+形状是从真实请求里学的，所以服务开始前先预热：`warm_prompt_accounting()` 走的是与线上完全相同的一条链路
+（`prepare_chat` → 槽位 → `generate`），只是每条只生成 1 个 token，覆盖 thinking × 工具四种组合（约 2 s）。
+它排在启动时的 KV 自检之后 —— runtime 只在**第二次及以后**的生成里才会补出自己那套模板，第一次不会，
+先跑一次小生成把模板状态建立起来，四条形状才都学得全。第一条真实请求进来时口径已经是对的。
+
+`tools/token_count_check.py` 直接对七种 prompt 形状（普通、长 system、多轮、带工具、开思考、
+工具+思考、中文）逐个比较估算与真实 `usage.prompt_tokens`，当前全部 `diff=+0`。
+这条不变量也由 `tools/protocol_check.py` 的 `input_tokens == usage`、`count_tokens == usage`、
+`thinking-on token count` 三项目守着。
+
+已知代价：`--system-in-prompt on` 时我们已经把整段 ChatML（system 块、各轮标记、生成引导）写进了文本，
+runtime 又补了它自己那一份 —— 就是上表的 `pre` + `post` + 那 61 token。模型看到的 prompt 里这部分出现两次，
+每轮白花这些 token。计数与预算已经把它算进去，不会算错；要真正去掉得改 `compose_spark()` 与
+`set_chat_template` 的分工，并重跑槽位续接、工具流、思考分离整套验证（见 §6）。
+
+`--system-in-prompt off` 是对照用的实验模式：那种情况下 system/prefix/postfix 走
+`set_chat_template`，而实测 runtime 不吃 `system_prompt`，计数口径与上面不同，不作精确保证。
+
 ## 4. 采样与复读
 
 默认采样值来自**模型厂商**的 `generation_config.json`：`temperature=1.0`、`top_p=0.95`、
@@ -425,6 +472,11 @@ journalctl -u rk1828-spark -f
   服务端只能回一条空 `content`。现象、尝试过程和证据见 §4.3 —— 这是模型与 1.2.0 运行时叠加出来的限制，
   不是服务端加个开关能绕过的。
 - 流式响应不能在同一条连接上 keep-alive（没有 Content-Length，只能靠关连接收尾）。
+- **ChatML 骨架在 prompt 里出现两次**：`--system-in-prompt on` 时我们自己写了完整一段（system 块、
+  各轮标记、生成引导），runtime 收到带角色的输入后又补一份它自己的（实测 `pre` 132 B + `post` 70 B +
+  单独编码的 61 token）。计数与预算已经把这部分算进去（§3.4），所以只是每轮白花这些 token，不会算错；
+  要真正去掉得改 `compose_spark()` 与 `set_chat_template` 的分工，并重跑槽位续接、工具流、
+  思考分离整套验证。
 - 长上下文 prefill 实测：38,006 token 用 72.0 s，53,166 token 用 115.6 s，都成功且 needle 能召回。
   加压时建议一级一级往上试，每级复查卡状态（`rknn-smi info` 的 `Online/OK` 与空闲内存）。
 

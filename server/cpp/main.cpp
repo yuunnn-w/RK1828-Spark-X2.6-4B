@@ -335,6 +335,10 @@ int main(int argc, char** argv) {
       g_slots.configure(0, g_cfg.kv_slot_dir, g_cfg.kv_slot_min_tokens);
     }
   }
+  // 到这里 runtime 的模板状态已经建立（上面的 KV 自检跑过一轮），再把 token 计数口径标定好：
+  // 预算检查、*input_tokens、Anthropic 的 count_tokens 都依赖它；真实生成每次还会重新校正。
+  warm_prompt_accounting();
+
   g_ready = true;
 
   HttpServer srv;

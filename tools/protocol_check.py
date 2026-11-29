@@ -630,22 +630,53 @@ def main():
     except Exception as e:
         bad("anthropic thinking", "%s %s %s" % (st, e, body[:160]))
 
-    # 17) token 计数：/v1/messages/count_tokens 与 /v1/chat/completions/input_tokens
+    # 17) token 计数：count_tokens / input_tokens 必须与真实 usage 一致（预算和计费都按这套数）
     count_msgs = [{"role": "user", "content": "Count these tokens carefully: the quick brown fox."}]
-    st, body = c.post("/v1/messages/count_tokens", {
-        "model": "Spark-X2.6-4B", "max_tokens": 32, "messages": count_msgs,
-    })
-    st2, body2 = c.post("/v1/chat/completions/input_tokens", {
-        "model": "Spark-X2.6-4B", "max_tokens": 32,
-        "chat_template_kwargs": {"thinking": False}, "messages": count_msgs,
-    })
+    probe_chat = {"model": "Spark-X2.6-4B", "max_tokens": 16, "temperature": 0,
+                  "chat_template_kwargs": {"thinking": False}, "messages": count_msgs}
+    probe_anth = {"model": "Spark-X2.6-4B", "max_tokens": 16, "temperature": 0,
+                  "thinking": {"type": "disabled"}, "messages": count_msgs}
+    st, body = c.post("/v1/messages/count_tokens", probe_anth)
+    st2, body2 = c.post("/v1/chat/completions/input_tokens", probe_chat)
     try:
         a = json.loads(body)["input_tokens"]
         b2 = json.loads(body2)["input_tokens"]
         assert a > 0 and b2 > 0, "zero token count"
-        ok("token counting", "anthropic=%d openai=%d" % (a, b2))
+        ok("token counting endpoints", "anthropic=%d openai=%d" % (a, b2))
     except Exception as e:
-        bad("token counting", "%s/%s %s %s" % (st, st2, e, (body + body2)[:160]))
+        bad("token counting endpoints", "%s/%s %s %s" % (st, st2, e, (body + body2)[:160]))
+        a = b2 = 0
+
+    st, body = c.post("/v1/chat/completions", probe_chat)
+    try:
+        real = json.loads(body)["usage"]["prompt_tokens"]
+        assert b2 == real, "input_tokens=%d but the request actually used %d" % (b2, real)
+        ok("input_tokens == usage", "%d tokens" % real)
+    except Exception as e:
+        bad("input_tokens == usage", "%s %s" % (e, body[:160]))
+
+    st, body = c.post("/v1/messages", probe_anth)
+    try:
+        u = json.loads(body)["usage"]
+        real = u["input_tokens"] + u.get("cache_read_input_tokens", 0)
+        assert a == real, "count_tokens=%d but the request actually used %d" % (a, real)
+        ok("count_tokens == usage", "%d tokens" % real)
+    except Exception as e:
+        bad("count_tokens == usage", "%s %s" % (e, body[:160]))
+
+    # 17b) 开思考的口径也要对得上（runtime 在两种模式下补的标记不同）
+    probe_think = {"model": "Spark-X2.6-4B", "max_tokens": 16, "temperature": 0,
+                   "chat_template_kwargs": {"thinking": True}, "messages": count_msgs}
+    st, body = c.post("/v1/chat/completions/input_tokens", probe_think)
+    try:
+        est_t = json.loads(body)["input_tokens"]
+        st2, body2 = c.post("/v1/chat/completions", probe_think)
+        d2 = json.loads(body2)
+        real_t = d2["usage"]["prompt_tokens"]
+        assert est_t == real_t, "thinking on: estimate=%d actual=%d" % (est_t, real_t)
+        ok("thinking-on token count", "%d tokens" % real_t)
+    except Exception as e:
+        bad("thinking-on token count", "%s %s" % (e, (body + body2)[:200]))
 
     # 18) /props 运行时参数
     st, body = c.get("/props")

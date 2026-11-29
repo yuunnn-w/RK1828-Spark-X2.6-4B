@@ -9,4 +9,7 @@
 
 void dispatch(const HttpRequest& rq, ResponseWriter& w);
 
+// 标定 prompt 计数口径（服务开始前调用一次）
+void warm_prompt_accounting();
+
 #endif

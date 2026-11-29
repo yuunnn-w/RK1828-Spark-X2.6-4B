@@ -138,6 +138,15 @@ public:
   int count_tokens(const std::string& text) const;
   // 把文本编码成 token 序列（用于槽位前缀指纹）；n_max 为上限
   int encode_tokens(const std::string& text, std::vector<int32_t>& out) const;
+  // prompt 计数口径 = 主机分词器数自己的文本 + runtime 在两侧补的部分（默认 system 块、生成引导、
+  // 注册工具时还要多一段）。后者用每次生成后 runtime 报的权威长度反推，按
+  // (thinking, use_tools) 四种组合分别标定；没标定过的组合退化为只算自己的文本（会偏小）。
+  long prompt_estimate(const std::string& text, bool thinking, bool tools) const;
+  // 下标 = (thinking?1:0)*2 + (tools?1:0)；未标定过返回 -1，形状未知返回空串
+  long prompt_overhead(int idx) const { return m_prompt_overhead[idx]; }
+  std::string prompt_shape_pre(int idx) const { return m_shape[idx].pre; }
+  std::string prompt_shape_post(int idx) const { return m_shape[idx].post; }
+  long prompt_shape_extra(int idx) const { return m_shape[idx].extra; }
   // 把 token 序列的 [from,to) 段还原成文本（用于 KV 截断后续写）
   std::string decode_range(const std::vector<int32_t>& ids, int from, int to) const;
   // 词嵌入表的均值池化 + L2 归一化（近似嵌入，不是训练过的 embedding 模型）
@@ -168,6 +177,8 @@ public:
   void update_bans();
   uint64_t gram_hash(int candidate) const;
   void note_text(const std::string& piece);
+  // 用 runtime 报的权威 prompt 长度反推它补上的部分（见 prompt_estimate）
+  void calibrate_prompt(const GenRequest& req, long auth);
 
   EngineConfig m_cfg;
   rknn3_context m_ctx = 0;
@@ -230,7 +241,16 @@ public:
   std::string m_out;
   size_t m_sent_len = 0;    // 已推送给 sink 的字节数（stop 截断后不再补发）
   size_t m_stop_scan = 0;   // stop 串扫描水位
-  int m_prompt_tok = 0;     // 本次 prompt 的真实 token 数（tokenizer 回调记录）
+  int m_prompt_tok = 0;     // 单次 tokenizer 调用的最大 token 数（只作兜底，见 calibrate_prompt）
+  std::string m_prompt_text;  // 上面那次调用收到的原文，用来还原 runtime 补上的部分
+  // runtime 拿去编码的字符串形状：pre + 我们的文本 + post（默认 system 块、生成引导都在里面）
+  struct PromptShape {
+    std::string pre, post;
+    long extra = 0;  // runtime 另外单独编码的那部分（与内容无关，实测各档位都是固定值）
+    bool known = false;
+  };
+  PromptShape m_shape[4];
+  long m_prompt_overhead[4] = {-1, -1, -1, -1};  // 形状还原不出来时按差值记
   std::string m_tmpl_sys, m_tmpl_pre, m_tmpl_post;  // 已下发的 chat 模板（变化才重设，避免重置 KV）
   bool m_tmpl_valid = false;
   std::string m_tools_sent;      // 已下发的工具定义

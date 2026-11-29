@@ -79,12 +79,12 @@ static std::string full_prompt_text(const PromptParts& pp) { return pp.system + 
 static bool check_prompt_budget(const PromptParts& pp, ChatParams& cp, std::string& msg, std::string& code,
                                 long* out_tokens) {
   std::string full = full_prompt_text(pp);
-  std::vector<int32_t> ptoks;
-  int ntok = g_engine.encode_tokens(full, ptoks);
+  int max_ctx = g_engine.model_max_ctx();
+  // 计数口径必须与 runtime 一致：主机分词器 + runtime 自己补的模板标记（prompt_estimate 里标定）
+  long ntok = g_engine.prompt_estimate(full, cp.thinking, cp.use_tools);
   if (out_tokens) {
     *out_tokens = ntok;
   }
-  int max_ctx = g_engine.model_max_ctx();
   if (max_ctx <= 0 || ntok <= 0) {
     return true;
   }
@@ -552,6 +552,68 @@ static void do_completions(const HttpRequest& rq, ResponseWriter& w) {
   resp["usage"] = completions_usage(res);
   resp["timings"] = timings_json(res);
   w.write_full(200, safe_dump(resp), "application/json");
+}
+
+namespace {
+class NullHandler : public StreamHandler {
+ public:
+  bool on_text(bool, const std::string&) override { return true; }
+  bool on_tool_start(int, const std::string&, const std::string&) override { return true; }
+  bool on_tool_args(int, const std::string&) override { return true; }
+  bool on_tool_end(int, const std::string&) override { return true; }
+};
+}  // namespace
+
+// 服务开始前把 token 计数口径标定好（docs/server.md §3.4）：走的是与真实请求完全相同的一条链路
+// （prepare_chat → 槽位 → generate），只是每条只生成 1 个 token。四种 thinking / 工具组合都过一遍，
+// 因为 runtime 补的部分按组合不同。
+void warm_prompt_accounting() {
+  json tools = json::array();
+  tools.push_back(json{{"type", "function"},
+                       {"function", json{{"name", "noop"},
+                                         {"description", "accounting warmup tool"},
+                                         {"parameters", json{{"type", "object"},
+                                                             {"properties", json::object()}}}}}});
+  static const int order[4][2] = {{0, 0}, {0, 1}, {1, 0}, {1, 1}};  // thinking, tools
+  // 两轮：runtime 只在第二次及以后的生成里才补出自己的那套模板，只跑一轮学不到 thinking off 那两档。
+  for (int pass = 0; pass < 2; ++pass) {
+  for (int i = 0; i < 4; ++i) {
+    bool th = order[i][0] == 1, tl = order[i][1] == 1;
+    json body = json::object();
+    body["messages"] = json::array();
+    body["messages"].push_back(json{{"role", "system"}, {"content", "accounting warmup"}});
+    body["messages"].push_back(json{{"role", "user"}, {"content", "accounting warmup"}});
+    body["max_tokens"] = 1;
+    body["temperature"] = 0.0f;
+    body["chat_template_kwargs"] = json{{"thinking", th}};
+    if (tl) {
+      body["tools"] = tools;
+    }
+    PreparedChat pc;
+    int status = 400;
+    std::string msg, code;
+    if (!prepare_chat(body, false, pc, status, msg, code)) {
+      LOGF("prompt accounting warmup rejected (%d): %s（预算检查会退回主机计数）", status, msg.c_str());
+      return;
+    }
+    NullHandler nh;
+    StreamParser parser(nh, pc.split_reason, pc.cp.use_tools);
+    GenResult res;
+    SlotPlan plan;
+    int ret = run_core(pc.pp, pc.gr, parser, res, plan);
+    if (ret != RKNN3_SUCCESS) {
+      LOGF("prompt accounting warmup failed ret=%d（预算检查会退回主机计数）", ret);
+      return;
+    }
+  }
+  }
+  LOGF("prompt accounting warmed up: pre=%ld/%ld/%ld/%ld post=%ld/%ld/%ld/%ld extra=%ld/%ld/%ld/%ld",
+       (long)g_engine.prompt_shape_pre(0).size(), (long)g_engine.prompt_shape_pre(1).size(),
+       (long)g_engine.prompt_shape_pre(2).size(), (long)g_engine.prompt_shape_pre(3).size(),
+       (long)g_engine.prompt_shape_post(0).size(), (long)g_engine.prompt_shape_post(1).size(),
+       (long)g_engine.prompt_shape_post(2).size(), (long)g_engine.prompt_shape_post(3).size(),
+       g_engine.prompt_shape_extra(0), g_engine.prompt_shape_extra(1), g_engine.prompt_shape_extra(2),
+       g_engine.prompt_shape_extra(3));
 }
 
 // ------------------------------------------------------------------ 其它端点
@@ -1276,6 +1338,20 @@ static void do_props(ResponseWriter& w) {
   p["endpoint_metrics"] = true;
   p["is_sleeping"] = false;
   p["kv_slots"] = g_cfg.kv_slots;
+  // token 计数口径：主机分词器 + runtime 补的模板标记（-1 = 还没标定过）
+  {
+    const char* names[4] = {"thinking_off_tools_off", "thinking_off_tools_on", "thinking_on_tools_off",
+                            "thinking_on_tools_on"};
+    ordered_json acc = ordered_json::object();
+    for (int i = 0; i < 4; ++i) {
+      // 差值兜底口径（-1 = 没标定过）；形状长度是真正用来估算的部分
+      acc[std::string("overhead_") + names[i]] = g_engine.prompt_overhead(i);
+      acc[std::string("shape_pre_bytes_") + names[i]] = (long)g_engine.prompt_shape_pre(i).size();
+      acc[std::string("shape_post_bytes_") + names[i]] = (long)g_engine.prompt_shape_post(i).size();
+      acc[std::string("shape_extra_") + names[i]] = g_engine.prompt_shape_extra(i);
+    }
+    p["prompt_accounting"] = acc;
+  }
   ordered_json params;
   params["temperature"] = g_cfg.temperature;
   params["top_k"] = g_cfg.top_k;

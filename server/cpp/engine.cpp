@@ -448,7 +448,8 @@ int Engine::cb_tokenizer(void* ud, const char* text, int32_t len, int32_t* token
   }
   e->m_hist.assign(tokens, tokens + n);
   if (n > e->m_prompt_tok) {
-    e->m_prompt_tok = n;  // 整段 prompt 的真实 token 数（KV 复用时的 prefill 数会小于它）
+    e->m_prompt_tok = n;  // 单次 tokenizer 调用的最大 token 数（只做兜底，见 calibrate_prompt）
+    e->m_prompt_text.assign(text, (size_t)(len > 0 ? len : 0));
   }
   return n;
 }
@@ -1038,6 +1039,76 @@ int Engine::count_tokens(const std::string& text) const {
   return encode_tokens(text, unused);
 }
 
+// 标定 prompt 计数口径：从 tokenizer 回调里还原 runtime 实际编码的字符串形状
+// （pre + 我们送的文本 + post），还原不出来时退回按差值记。只在全量送入时标定 ——
+// 槽位续接送的是后缀，差值不代表整段 prompt。
+void Engine::calibrate_prompt(const GenRequest& req, long auth) {
+  if (req.cached_prefix_tokens > 0 || auth <= 0) {
+    return;
+  }
+  if (!req.system_prompt.empty() || !req.prompt_prefix.empty() || !req.prompt_postfix.empty()) {
+    return;  // --system-in-prompt off 是对照模式，不做保证
+  }
+  int slot = (req.thinking ? 1 : 0) * 2 + (req.use_tools ? 1 : 0);
+  size_t pos = m_prompt_text.find(req.text);
+  if (pos != std::string::npos && !req.text.empty()) {
+    std::string pre = m_prompt_text.substr(0, pos);
+    std::string post = m_prompt_text.substr(pos + req.text.size());
+    // runtime 除了这段组合还会单独编码一部分（与内容无关），一起记下来
+    long shaped = (long)count_tokens(pre + req.text + post);
+    long extra = auth - shaped;
+    if (extra < 0) {
+      extra = 0;
+    }
+    PromptShape& sh = m_shape[slot];
+    if (sh.pre != pre || sh.post != post || sh.extra != extra) {
+      sh.pre = pre;
+      sh.post = post;
+      sh.extra = extra;
+      sh.known = true;
+      LOGN("prompt shape thinking=%d tools=%d pre=%zuB post=%zuB shaped=%ld extra=%ld runtime=%ld",
+           (int)req.thinking, (int)req.use_tools, pre.size(), post.size(), shaped, extra, auth);
+    }
+    return;
+  }
+  long own = (long)count_tokens(req.text);
+  if (own <= 0) {
+    return;
+  }
+  long added = auth - own;
+  if (added < 0) {
+    added = 0;
+  }
+  if (m_prompt_overhead[slot] != added) {
+    LOGN("prompt accounting thinking=%d tools=%d host_count=%ld runtime_prompt=%ld overhead=%ld", (int)req.thinking,
+         (int)req.use_tools, own, auth, added);
+  }
+  m_prompt_overhead[slot] = added;
+}
+
+long Engine::prompt_estimate(const std::string& text, bool thinking, bool tools) const {
+  if (text.empty()) {
+    return 0;
+  }
+  int want = (thinking ? 1 : 0) * 2 + (tools ? 1 : 0);
+  const PromptShape& sh = m_shape[want];
+  if (sh.known) {
+    long n = (long)count_tokens(sh.pre + text + sh.post) + sh.extra;
+    if (n > 0) {
+      return n;
+    }
+  }
+  long n = (long)count_tokens(text);
+  if (n <= 0) {
+    return 0;
+  }
+  long ov = m_prompt_overhead[want];
+  if (ov < 0) {
+    ov = m_prompt_overhead[want & ~1];  // 同一 thinking 的另一档兜底
+  }
+  return n + (ov > 0 ? ov : 0);
+}
+
 bool Engine::embed_mean(const std::string& text, std::vector<float>& out) const {
   out.clear();
   if (!m_ready || !m_embed || m_embedding_dim <= 0 || text.empty()) {
@@ -1280,24 +1351,28 @@ int Engine::generate(const GenRequest& req, GenResult& out, TextSink* sink) {
   }
   out.kv_total_tokens = n_total;
   out.runtime_reused_tokens = n_reuse;
-  if (st.input_tokens && st.n_input_tokens > 0 && st.n_input_tokens < 1000000) {
+  bool ids_ok = (st.input_tokens && st.n_input_tokens > 0 && st.n_input_tokens < 1000000);
+  if (ids_ok) {
     out.prompt_token_ids.assign(st.input_tokens, st.input_tokens + st.n_input_tokens);
+    // 续接时 runtime 只给本次新增的 token（长度正好等于 n_prefill）
     out.prompt_ids_suffix = (req.cached_prefix_tokens > 0 && (long)st.n_input_tokens == n_prefill);
-    // runtime 自己的 token 数是权威值：主机分词器与它可能不一致（特殊标记）
-    out.prompt_tokens = out.prompt_ids_suffix ? (long)req.cached_prefix_tokens + (long)st.n_input_tokens
-                                              : (long)st.n_input_tokens;
   }
-  // 本次实际送进去的文本 token 数（tokenizer 回调记录；runtime 分块调用时取最大值）
-  long sent_tok = (long)m_prompt_tok;
-  if (sent_tok <= 0) {
-    sent_tok = n_prefill;  // 兜底
+  // 本次 prompt 的权威 token 数以 runtime 自己报的为准：主机分词器与它可能不一致，
+  // 而且 runtime 会自己在两侧补上默认 system 块与生成引导。tokenizer 回调只作兜底 ——
+  // runtime 会分几次调用它（先 system 块、再本轮文本），取最大值会把其中一段当成整段。
+  long auth = -1;
+  if (ids_ok) {
+    auth = (long)st.n_input_tokens + (out.prompt_ids_suffix ? (long)req.cached_prefix_tokens : 0L);
   }
+  if (auth <= 0) {
+    auth = n_prefill + n_reuse;
+  }
+  if (auth <= 0) {
+    auth = m_prompt_tok > 0 ? (long)m_prompt_tok : n_prefill;
+  }
+  calibrate_prompt(req, auth);
   out.reused_tokens = req.cached_prefix_tokens > 0 ? (long)req.cached_prefix_tokens : n_reuse;
-  out.prompt_tokens = (long)req.cached_prefix_tokens + sent_tok;
-  // runtime 自己报告的 prefill+reuse 更大时以它为准（例如 runtime 内部做了前缀匹配）
-  if (out.prompt_tokens < n_prefill + n_reuse) {
-    out.prompt_tokens = n_prefill + n_reuse;
-  }
+  out.prompt_tokens = auth;
 
   long ft = m_first_token_t ? m_first_token_t : t1;
   out.prefill_ms = (double)(ft - m_t0) / 1000.0;
