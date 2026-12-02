@@ -56,6 +56,12 @@ exec env TMPDIR="${TMPDIR:-/run/rknn3}" "$BIN" \
     --kv-slots "${KV_SLOTS:-0}" \
     --kv-slot-dir "${KV_SLOT_DIR:-/run/rk1828-kv}" \
     --kv-slot-min-tokens "${KV_SLOT_MIN_TOKENS:-1024}"     --kv-slot-max-image-mb "${KV_SLOT_MAX_IMAGE_MB:-2560}"     --kv-slot-max-total-mb "${KV_SLOT_MAX_TOTAL_MB:-10240}" \
+    --kv-slot-rewind "${KV_SLOT_REWIND:-auto}" \
+    --kv-slot-swap "${KV_SLOT_SWAP:-auto}" \
+    --kv-slot-activity-tau "${KV_SLOT_ACTIVITY_TAU:-1800}" \
+    --kv-slot-len-weight "${KV_SLOT_LEN_WEIGHT:-1.0}" \
+    --kv-slot-keep-floor "${KV_SLOT_KEEP_FLOOR:-0.25}" \
+    --kv-slot-sim-floor "${KV_SLOT_SIM_FLOOR:-0.10}" \
     --stream-tools "${STREAM_TOOLS:-on}" \
     --tool-grammar "${TOOL_GRAMMAR:-on}" \
     --embeddings "${EMBEDDINGS:-on}" \

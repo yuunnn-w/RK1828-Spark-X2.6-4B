@@ -28,7 +28,7 @@ const char* const g_fingerprint = "fp_rk1828_spark_20261129";
 
 // 发版号只在这一处定义：Server 头、/props、/v1/models 的 meta 都读它。
 // 提示词模板变化时 g_fingerprint 的日期也要一起改，客户端靠它区分两套 prompt。
-const char* const SPARK_SERVER_VERSION = "1.2.2";
+const char* const SPARK_SERVER_VERSION = "1.3.0";
 
 AppConfig g_cfg;
 Engine g_engine;
@@ -121,6 +121,24 @@ json Metrics::snapshot() {
   j["kv_slots"] = g_cfg.kv_slots;
   j["kv_slot_resident"] = g_slots.resident_id();
   j["kv_image_bytes"] = g_slots.image_bytes();
+  // 缓存效果：命中率与省下的 prefill 工作量（见 docs/server.md §3.2）
+  {
+    SlotStats s = g_slots.stats();
+    ordered_json kv;
+    kv["requests"] = s.req;
+    kv["hits"] = s.hit;
+    kv["hits_partial"] = s.hit_rewind;
+    kv["misses"] = s.miss;
+    kv["hit_rate"] = s.req > 0 ? (double)s.hit / (double)s.req : 0.0;
+    kv["reused_tokens"] = s.reused_tokens;
+    kv["reprefill_tokens"] = s.reprefill_tokens;
+    kv["images_saved"] = s.img_saved;
+    kv["images_loaded"] = s.img_loaded;
+    kv["images_wasted"] = s.img_wasted;
+    kv["save_ms_total"] = s.save_ms;
+    kv["load_ms_total"] = s.load_ms;
+    j["kv_cache"] = kv;
+  }
   return j;
 }
 

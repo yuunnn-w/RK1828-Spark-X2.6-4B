@@ -94,9 +94,17 @@ struct AppConfig {
   // KV 槽位分页：主机内存里存多个会话的 KV 镜像，卡上只放活跃的那一个（0 = 关闭，旧行为）
   int kv_slots = 0;
   std::string kv_slot_dir = "/dev/shm/rk1828-kv";
-  int kv_slot_min_tokens = 1024;  // 前缀短于此就不如直接重算，别浪费拷贝时间
+  int kv_slot_min_tokens = 1024;  // 前缀短于此就不建镜像（重算更便宜）；卡上已有的复用不看它
   int kv_slot_max_image_mb = 1536;  // 单槽镜像上限（64K 上下文实测约 2.4 GB，超出就丢弃该槽镜像）
-  int kv_slot_max_total_mb = 4096;  // 所有镜像总预算（超出按 LRU 丢弃）
+  int kv_slot_max_total_mb = 4096;  // 所有镜像总预算（超出按 score/字节 淘汰）
+  // 部分复用：新提示词与缓存只共享一段前缀时，把卡上的 KV 截到最近的轮次接缝再继续。
+  // auto = 由启动自检决定（这条路径要靠 runtime 的 keep_n_tokens 真的能截断并接上）。
+  std::string kv_slot_rewind = "auto";
+  std::string kv_slot_swap = "auto";   // 换出/换回镜像；auto = 由启动自检决定
+  double kv_slot_tau_sec = 1800;       // 保留权重里"最近用过"的衰减时间常数（半衰期 = τ·ln2）
+  double kv_slot_len_weight = 1.0;     // 长度权重指数：0=纯 LRU，1=期望省下的 prefill token
+  double kv_slot_keep_floor = 0.25;    // 公共前缀占这段缓存的比例下限（别把大上下文白白扔了）
+  double kv_slot_sim_floor = 0.10;     // 公共前缀占新提示词的比例下限（省得太少就不折腾）
 
   // 流式工具调用：true = 按 OpenAI 规范增量下发 delta.tool_calls 并从正文里隐藏模板标记
   bool stream_tool_parse = true;

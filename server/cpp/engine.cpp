@@ -1526,9 +1526,15 @@ int Engine::generate(const GenRequest& req, GenResult& out, TextSink* sink) {
 
   if (!req.keep_kv_after) {
     rknn3_session_clear_kvcache(m_sess, RKNN3_KVCACHE_CLEAR_ALL, nullptr);
-  }
-  if (m_grammar_ready) {
-    rknn3_session_clear_grammar(m_sess);
+    // 不保留 KV 时顺手把语法约束也清掉。保留 KV（槽位模式）时故意不在这儿清：
+    // clear_grammar 同样会重置 session，会让下一个请求的"槽位命中"变成悄悄丢上下文
+    // （实测过一次：报 prefix=52878 命中，下一轮 state 只有 total=3435）。
+    // 下一次 generate 开头会按请求需要重新下发或清除，并由 session_state_changes() 提前告知调用方。
+    if (m_grammar_ready) {
+      rknn3_session_clear_grammar(m_sess);
+      m_grammar_sent.clear();
+      m_grammar_type_sent = -1;
+    }
   }
   m_res = NULL;
   m_sink = NULL;
@@ -1536,6 +1542,32 @@ int Engine::generate(const GenRequest& req, GenResult& out, TextSink* sink) {
 }
 
 int Engine::clear_kvcache() { return m_sess ? rknn3_session_clear_kvcache(m_sess, RKNN3_KVCACHE_CLEAR_ALL, nullptr) : -1; }
+
+// 与 generate() 里下发这些设置的判断逐条对应：任何一条会真的下发/清除，就算"会话级设置要变"。
+// 这里必须和 generate() 保持一致，否则槽位会按一个已经不存在的 KV 前缀去续接。
+bool Engine::session_state_changes(const GenRequest& req) const {
+  if (!m_tmpl_valid || req.system_prompt != m_tmpl_sys || req.prompt_prefix != m_tmpl_pre ||
+      req.prompt_postfix != m_tmpl_post) {
+    return true;
+  }
+  if (m_grammar_ready) {
+    if (req.use_grammar) {
+      if (req.grammar_str != m_grammar_sent || req.grammar_type != m_grammar_type_sent) {
+        return true;
+      }
+    } else if (!m_grammar_sent.empty() || m_grammar_type_sent >= 0) {
+      return true;
+    }
+  }
+  if (req.use_tools && !req.tools_json.empty()) {
+    if (req.tools_json != m_tools_sent) {
+      return true;
+    }
+  } else if (!m_tools_sent.empty()) {
+    return true;
+  }
+  return false;
+}
 int Engine::truncate_kvcache(uint32_t n_tokens) {
   if (!m_sess) {
     return -1;

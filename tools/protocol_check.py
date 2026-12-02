@@ -724,6 +724,9 @@ def main():
            % (len(got_text), fin, usage.get("completion_tokens")))
 
     # 20) 多轮 KV 槽位续接（同时记录输出用于 on/off 对拍）
+    #     每一轮都顺带核对 usage.prompt_tokens == /v1/chat/completions/input_tokens：
+    #     槽位续接之后"这段会话到底缓存了多少 token"只有服务端知道，第三轮起最容易算错
+    #     （早期版本把 runtime 单次报告的 n_total_tokens 当成了 KV 真实长度）。
     turns = []
     prefix = []
     msgs = [{"role": "system", "content": LONG_SYS}, {"role": "user", "content": "My name is Ada. Remember it. Answer with OK only."}]
@@ -738,6 +741,12 @@ def main():
             u = d.get("usage") or {}
             prefix.append(u.get("kv_prefix_tokens", 0))
             turns.append(ans)
+            stc, bodyc = c.post("/v1/chat/completions/input_tokens", b)
+            want = json.loads(bodyc).get("input_tokens") if stc == 200 else None
+            got = u.get("prompt_tokens")
+            if isinstance(want, int) and want != got:
+                bad("multi-turn token accounting turn %d" % (i + 1), "usage.prompt_tokens=%r but input_tokens=%d"
+                    % (got, want))
             msgs = msgs + [{"role": "assistant", "content": ans}, {"role": "user", "content": user_text}]
         except Exception as e:
             bad("multi-turn slot turn %d" % (i + 1), "%s %s" % (st, e))

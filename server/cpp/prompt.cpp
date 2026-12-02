@@ -192,10 +192,12 @@ PromptParts compose_spark(const json& messages, bool thinking, const std::string
   }
 
   std::string text;
+  std::vector<size_t> seams;  // 每轮在 text 坐标里的起点（下一段的结束标记处）
   for (size_t i = 0; i < turns.size(); ++i) {
     if (i == 0) {
       text = turns[i].body;  // 第一轮的标记由 runtime 的 prompt_prefix 提供
     } else {
+      seams.push_back(text.size());  // 从这里起是"上一轮的结束标记 + 本轮的开头标记"
       text += SPK_EOS;
       text += SPK_SOS;
       text += turns[i].marker;
@@ -214,6 +216,11 @@ PromptParts compose_spark(const json& messages, bool thinking, const std::string
     // （往 system 里放独有信息模型读不到，prompt_tokens 也不计它），官方 multicard 示例同样
     // 建议"自己把模板拼进 prompt"。所以这里把 system 块、各轮标记与生成引导全写进 prompt 文本。
     p.text = p.system + std::string(SPK_SOS) + turns[0].marker + text + gen_prompt;
+    // 把接缝换算到 p.text 的坐标：第一轮的标记是手工拼上去的，所以整段有一个固定偏移。
+    const size_t base = p.system.size() + strlen(SPK_SOS) + turns[0].marker.size();
+    for (size_t i = 0; i < seams.size(); ++i) {
+      p.turn_seams.push_back(base + seams[i]);
+    }
     p.system.clear();
     p.prefix.clear();
     p.postfix.clear();

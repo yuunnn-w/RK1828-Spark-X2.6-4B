@@ -35,7 +35,8 @@
 | `gguf_token_id.py` | 查 `tokenizer.gguf` 里某个标记是不是单个 token（思考结束标记 = id 4，`token_type=USER_DEFINED`，不是停止符）——服务端的思考段兜底依赖这一条 | `tools/gguf_token_id.py <tokenizer.gguf> "</think>"` |
 | `token_count_check.py` | **token 计数口径**：七种 prompt 形状（普通、长 system、多轮、带工具、开思考、工具+思考、中文）逐个比较 `input_tokens` 估算与真实 `usage.prompt_tokens`，要求 `diff=+0`；顺带打印 `/props` 里的当前口径 | `--base` |
 | `agent_check.py` | **Agent 端到端**：思考开着 + 流式，两轮工具调用（要 `tool_calls`、参数可解析，再回放 `tool_result` 看第二轮是否用上结果） | `--base`、`--thinking on|off` |
-| `slot_think_check.py` | 思考开着时的 **KV 槽位续接**：把上一轮的 `reasoning_content` 原样回放，第二轮必须命中槽位（`kv_prefix_tokens > 0`）且不丢上下文；再对照"不回放 reasoning"的冷启动 | `--base` |
+| `slot_think_check.py` | 思考开着时的 **KV 槽位续接**：把上一轮的 `reasoning_content` 原样回放，第二轮必须命中槽位（`kv_prefix_tokens > 0`）且不丢上下文；再对照"不回放 reasoning"的冷启动 | `--base`、`--out` |
+| `cache_probe.py` | **缓存命中率与保留策略实测**：按真实客户端会做的事排一串请求（连续多轮、原样重试、不回放上一轮、改写最后一轮、分支、短会话、多会话挤占槽位后再回来），逐条看有没有复用、是不是部分复用，并且**每条都问一个只有上下文还在才答得出的暗号**（命中但答错比未命中更严重）。末尾打服务端的 `stats`（hit_rate/reused_tokens/images_wasted/session_resets）和每个槽的 `activity/score`，用来判断驱逐顺序是否符合预期。`--slots off` 是对照组（全部应当不命中）。 | `--base`、`--model`、`--slots on\|off`、`--out cache.json` |
 | `fuse_audit.py` | 熔断判得准不准（与 `repeat_probe.py` 相对）：抓一段真实的退化输出，把重复出现的片段按"连续重复 / 分散复用"分类，并读 `usage.degeneration_veto` / `degeneration_loop` 看是哪一层触发的。短句式反复出现不算循环 | `--base`、`--samples`、`--temperature`、`--save-dir` |
 | `reasoning_probe.py` | 思考通道专项：thinking on/off × 非流式/流式 × 完整/截断，检查 `reasoning_content` 与 SSE 每行 UTF-8 | `--base` |
 | `perf_probe.py` / `timing_probe.py` / `mt_sweep.py` | prefill/decode 吞吐与"是否存在每请求固定开销"的定量判定 | — |

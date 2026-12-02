@@ -96,9 +96,18 @@ static void print_usage(const char* prog) {
       "                          off = 改走 rknn3_session_set_chat_template 的 system_prompt；实测该参数\n"
       "                          对 Spark-X2.6 不生效（客户端 system 内容进不了模型），仅作对照用\n"
       "  --kv-slots N            KV 槽位数（0=关闭；最多 8，默认 0）。主机内存保存每个会话的 KV 镜像，\n"
-      "                          卡上只放活跃槽；未命中且槽满时按 LRU 清理最不活跃的槽\n"
+      "                          卡上只放活跃槽。命中按最长公共前缀算（含原样重放、客户端改写上一轮），\n"
+      "                          槽满时按保留权重驱逐：活跃度（指数衰减）× 长度权重，短的先丢\n"
       "  --kv-slot-dir DIR       KV 镜像目录（默认 /dev/shm/rk1828-kv）\n"
-      "  --kv-slot-min-tokens N  前缀短于此 token 数不建镜像（默认 1024）\n"
+      "  --kv-slot-min-tokens N  前缀短于此 token 数不建镜像（默认 1024；卡上已有的 KV 复用不看它）\n"
+      "  --kv-slot-rewind on|off|auto  允许把卡上的 KV 截到最近一个轮次接缝做部分复用（默认 auto：\n"
+      "                          启动自检确认可用才开。runtime 的 keep_n_tokens 不生效时自动关掉）\n"
+      "  --kv-slot-swap on|off|auto   允许把不活跃的会话存成主机镜像再换回卡上（默认 auto，同上）。\n"
+      "                          关掉或自检不过就不存镜像 —— 换不回来的镜像每段白花 0.7–3.7 s\n"
+      "  --kv-slot-activity-tau S   保留权重里\"最近用过\"的衰减时间常数（默认 1800 秒）\n"
+      "  --kv-slot-len-weight G     长度权重指数：0=纯 LRU，1=期望省下的 prefill token（默认 1）\n"
+      "  --kv-slot-keep-floor F     公共前缀占这段缓存的比例下限（默认 0.25，别把大上下文白白扔了）\n"
+      "  --kv-slot-sim-floor F      公共前缀占新提示词的比例下限（默认 0.10，省得太少就不折腾）\n"
       "  --stream-tools on|off   流式 tool_calls 增量下发（默认 on；off = 末尾整包下发，仅排障用）\n"
       "  --tool-grammar on|off   tool_choice=required/指定函数时用 structural_tag 强制结构（默认 on）\n"
       "  --thinking-grammar on|off  思考开启时用 structural_tag 强制'思考段 -> 结束标记 -> 自由回答'\n"
@@ -184,6 +193,12 @@ int main(int argc, char** argv) {
     else if (a == "--kv-slot-min-tokens") { g_cfg.kv_slot_min_tokens = atoi(v.c_str()); ++i; }
     else if (a == "--kv-slot-max-image-mb") { g_cfg.kv_slot_max_image_mb = atoi(v.c_str()); ++i; }
     else if (a == "--kv-slot-max-total-mb") { g_cfg.kv_slot_max_total_mb = atoi(v.c_str()); ++i; }
+    else if (a == "--kv-slot-rewind") { g_cfg.kv_slot_rewind = v; ++i; }
+    else if (a == "--kv-slot-swap") { g_cfg.kv_slot_swap = v; ++i; }
+    else if (a == "--kv-slot-activity-tau") { g_cfg.kv_slot_tau_sec = atof(v.c_str()); ++i; }
+    else if (a == "--kv-slot-len-weight") { g_cfg.kv_slot_len_weight = atof(v.c_str()); ++i; }
+    else if (a == "--kv-slot-keep-floor") { g_cfg.kv_slot_keep_floor = atof(v.c_str()); ++i; }
+    else if (a == "--kv-slot-sim-floor") { g_cfg.kv_slot_sim_floor = atof(v.c_str()); ++i; }
     else if (a == "--stream-tools") { g_cfg.stream_tool_parse = (v == "on" || v == "1" || v == "true"); ++i; }
     else if (a == "--tool-grammar") { g_cfg.tool_grammar = (v == "on" || v == "1" || v == "true"); ++i; }
     else if (a == "--thinking-grammar") { g_cfg.thinking_grammar = (v == "on" || v == "1" || v == "true"); ++i; }
@@ -300,58 +315,44 @@ int main(int argc, char** argv) {
     LOGF("engine init failed ret=%d", ret);
     return 2;
   }
-  g_slots.configure(g_cfg.kv_slots, g_cfg.kv_slot_dir, g_cfg.kv_slot_min_tokens,
-                    (long)g_cfg.kv_slot_max_image_mb * 1024 * 1024, (long)g_cfg.kv_slot_max_total_mb * 1024 * 1024);
+  SlotPolicy pol;
+  pol.max_slots = g_cfg.kv_slots;
+  pol.min_prefix = g_cfg.kv_slot_min_tokens;
+  pol.max_image_bytes = (long)g_cfg.kv_slot_max_image_mb * 1024 * 1024;
+  pol.max_total_bytes = (long)g_cfg.kv_slot_max_total_mb * 1024 * 1024;
+  pol.rewind = (g_cfg.kv_slot_rewind != "off");
+  pol.swap = (g_cfg.kv_slot_swap != "off");
+  pol.tau_sec = g_cfg.kv_slot_tau_sec;
+  pol.len_gamma = g_cfg.kv_slot_len_weight;
+  pol.keep_floor = g_cfg.kv_slot_keep_floor;
+  pol.sim_floor = g_cfg.kv_slot_sim_floor;
+  g_slots.configure(pol, g_cfg.kv_slot_dir);
   if (g_cfg.kv_slots > 0) {
-    // 启动自检：确认这个 runtime/模型是否真的支持 load_kvcache 后的前缀复用。
-    // 实测 RKNN3 1.2.0 + Spark-X2.6：load 返回 0，但下一轮 reuse=0（KV 被重置），
-    // 若继续按"只送新增文本"续接就会丢上下文，所以这里检测失败就自动关闭槽位。
-    std::string probe;
-    for (int i = 0; i < 60; ++i) {
-      probe += "The quick brown fox jumps over the lazy dog. ";
-    }
-    GenRequest r1;
-    r1.text = probe;
-    r1.max_new_tokens = 1;
-    r1.temperature = 0.0f;
-    r1.thinking = false;
-    r1.keep_kv_after = true;
-    r1.timeout_ms = 30000;
-    GenResult g1;
-    int pr1 = g_engine.generate(r1, g1, NULL);
-    int pr2 = -1;
-    bool reuse_ok = false;
-    if (pr1 == RKNN3_SUCCESS) {
-      const char* tmp = "/tmp/rk1828-kv-selftest.kv";
-      if (g_engine.save_kvcache(tmp) == 0) {
-        g_engine.clear_kvcache();
-        if (g_engine.load_kvcache(tmp) == 0) {
-          GenRequest r2 = r1;
-          r2.cached_prefix_tokens = (int)g1.kv_total_tokens;
-          r2.keep_kv_after = false;
-          GenResult g2;
-          pr2 = g_engine.generate(r2, g2, NULL);
-          reuse_ok = (pr2 == RKNN3_SUCCESS && g2.runtime_reused_tokens > 0);
-          LOGF("kv self-test: ret=%d runtime_reuse=%ld prompt=%ld total=%ld", pr2, g2.runtime_reused_tokens,
-               (long)g2.prompt_tokens, g2.kv_total_tokens);
-        }
-        unlink(tmp);
-      }
-      g_engine.clear_kvcache();
-    }
-    if (reuse_ok) {
-      g_kv_probe = "ok";
-      LOGF("kv self-test passed: runtime supports KV prefix reuse");
-    } else {
+    // 启动自检：用真实请求（只送新增的一轮、截到接缝、换出再换回）各跑一遍，
+    // 判据是"模型还看不看得见上下文"，不是 runtime 的 n_reuse_tokens（那条路径它不记账）。
+    // 没通过的能力一律不用；连末端续接都不通就整个关掉槽位（退回完整历史，结果仍正确）。
+    SlotCaps caps = g_slots.selftest(g_engine);
+    if (!caps.tail) {
+      LOGF("kv self-test FAILED: this runtime does not keep a host-requested KV prefix across runs; "
+           "KV slot paging disabled -- requests keep full history and stay correct");
+      SlotPolicy off = pol;
+      off.max_slots = 0;
+      g_slots.configure(off, g_cfg.kv_slot_dir);
       g_kv_probe = "unsupported";
-      LOGF("kv self-test FAILED (ret=%d/%d): this runtime does not reuse a loaded KV across runs; "
-           "KV slot paging disabled -- requests keep full history and stay correct", pr1, pr2);
-      g_slots.configure(0, g_cfg.kv_slot_dir, g_cfg.kv_slot_min_tokens);
+    } else {
+      g_kv_probe = caps.rewind ? (caps.rewind_after_swap ? "ok+rewind+swap" : "ok+rewind")
+                               : (caps.swap ? "ok+swap" : "ok");
+      LOGF("kv self-test passed: tail=1 swap=%d rewind=%d rewind_after_swap=%d", (int)caps.swap, (int)caps.rewind,
+           (int)caps.rewind_after_swap);
     }
   }
   // 到这里 runtime 的模板状态已经建立（上面的 KV 自检跑过一轮），再把 token 计数口径标定好：
   // 预算检查、*input_tokens、Anthropic 的 count_tokens 都依赖它；真实生成每次还会重新校正。
   warm_prompt_accounting();
+  if (g_cfg.kv_slots > 0) {
+    // 预热用的是占位会话，别让它们占着槽位影响真实流量的保留权重
+    g_slots.reset(g_engine);
+  }
 
   g_ready = true;
 

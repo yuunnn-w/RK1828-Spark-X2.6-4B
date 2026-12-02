@@ -74,11 +74,11 @@ GitHub Release 上挂的那份 `rknn_spark_server_aarch64_v<版本>.tar.gz` 由 
 
 ```bash
 cd <仓库> && (cd server && make -j4)
-sh scripts/make_release_asset.sh 1.2.2 server /tmp      # 产出 .tar.gz 与同名 .sha256
+sh scripts/make_release_asset.sh 1.3.0 server /tmp      # 产出 .tar.gz 与同名 .sha256
 ```
 
 包里只有可执行文件和一页 `README.txt`（写清楚它依赖同版本的 `librknn3_api` / 驱动，以及模型四件套）。
-拷回本机后 `gh release create v1.2.2 <tar.gz> <tar.gz.sha256>`。改代码要发版时，`server/cpp/app.cpp`
+拷回本机后 `gh release create v1.3.0 <tar.gz> <tar.gz.sha256>`。改代码要发版时，`server/cpp/app.cpp`
 里的 `SPARK_SERVER_VERSION` 是唯一版本源（`Server:` 头、`/props`、`/v1/models` 的 `meta.server_version`
 都读它），先改它再打标签。
 

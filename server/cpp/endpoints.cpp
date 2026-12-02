@@ -210,6 +210,11 @@ static json chat_usage(const GenResult& res, const SlotPlan& plan, long t0) {
     usage["kv_slot"] = plan.slot;
     usage["kv_prefix_tokens"] = plan.prefix_tokens;
     usage["kv_image_loaded"] = plan.loaded ? 1 : 0;
+    if (plan.rewound) {
+      // 部分命中：只共享一段前缀，卡上的 KV 已截到最近的轮次接缝
+      usage["kv_partial"] = 1;
+      usage["kv_reprefill_tokens"] = plan.new_tokens;
+    }
   }
   if (res.veto_hits > 0) {
     usage["degeneration_veto"] = res.veto_hits;
@@ -257,7 +262,8 @@ static int run_core(const PromptParts& pp, GenRequest& gr, StreamParser& parser,
     g_waiting--;
     g_m.active++;
     if (g_slots.enabled()) {
-      plan = g_slots.acquire(g_engine, pp.text);
+      GenRequest gr0 = gr;  // 完整提示词那一份：命中失败时要靠它整段重算
+      plan = g_slots.acquire(g_engine, pp.text, gr, 0);  // 0 = 让槽位按引擎标定口径自己估算
       if (plan.slot >= 0) {
         gr.cached_prefix_tokens = plan.prefix_tokens;
         gr.keep_kv_after = true;
@@ -265,15 +271,33 @@ static int run_core(const PromptParts& pp, GenRequest& gr, StreamParser& parser,
           gr.text = plan.send_text;
         }
       }
-    }
-    ret = g_engine.generate(gr, res, &parser);
-    if (g_slots.enabled() && plan.slot >= 0) {
-      if (ret == RKNN3_SUCCESS) {
-        g_slots.commit(plan.slot, pp.text, res.prompt_tokens, res.text, res.completion_tokens,
-                       res.kv_total_tokens, res.prompt_token_ids, res.prompt_ids_suffix, plan.prefix_tokens);
-      } else {
-        g_slots.invalidate(g_engine, plan.slot);
+      ret = g_engine.generate(gr, res, &parser);
+      if (plan.slot >= 0) {
+        bool retryable = (ret != RKNN3_SUCCESS && plan.reused && res.text.empty() && res.completion_tokens == 0);
+        if (retryable) {
+          // 命中路径在生成任何正文之前就失败了（例如那个位置没有可用的恢复点）：
+          // 不能把一次缓存尝试变成一次 500。丢掉这个槽的状态，按完整历史重来一次。
+          // 已经吐出过正文的失败不重试 —— 那会把一段回答变成两段。
+          LOGF("slot %d 命中后生成失败 ret=%d（prefix=%d）-> 整段重算一次", plan.slot, ret, plan.prefix_tokens);
+          g_slots.note_failed_reuse(plan.slot);
+          g_engine.clear_kvcache();
+          plan = g_slots.acquire(g_engine, pp.text, gr0, 0);
+          gr = gr0;
+          if (plan.slot >= 0) {
+            gr.cached_prefix_tokens = plan.prefix_tokens;
+            gr.keep_kv_after = true;
+          }
+          res = GenResult();
+          ret = g_engine.generate(gr, res, &parser);
+        }
+        if (ret == RKNN3_SUCCESS && plan.slot >= 0) {
+          g_slots.commit(g_engine, plan.slot, pp, res, plan.prefix_tokens);
+        } else if (ret != RKNN3_SUCCESS && plan.slot >= 0) {
+          g_slots.invalidate(g_engine, plan.slot);
+        }
       }
+    } else {
+      ret = g_engine.generate(gr, res, &parser);
     }
     g_m.active--;
   }
@@ -596,11 +620,8 @@ void warm_prompt_accounting() {
                                          {"parameters", json{{"type", "object"},
                                                              {"properties", json::object()}}}}}});
   static const int order[4][2] = {{0, 0}, {0, 1}, {1, 0}, {1, 1}};  // thinking, tools
-  // 三轮：runtime 的默认模板要到第二次生成之后才补上（第一轮 4 个请求都拿到"没有包裹"的样本，
-  // 第二轮第一个请求有时还没生效），多跑一轮让四种组合都拿到规范样本。每个请求只生成 1 token。
-  for (int pass = 0; pass < 3; ++pass) {
-  for (int i = 0; i < 4; ++i) {
-    bool th = order[i][0] == 1, tl = order[i][1] == 1;
+
+  auto warm_once = [&](bool th, bool tl) -> int {
     json body = json::object();
     body["messages"] = json::array();
     body["messages"].push_back(json{{"role", "system"}, {"content", "accounting warmup"}});
@@ -616,19 +637,31 @@ void warm_prompt_accounting() {
     std::string msg, code;
     if (!prepare_chat(body, false, pc, status, msg, code)) {
       LOGF("prompt accounting warmup rejected (%d): %s（预算检查会退回主机计数）", status, msg.c_str());
-      return;
+      return -1;
     }
     NullHandler nh;
     StreamParser parser(nh, pc.split_reason, pc.cp.use_tools);
     GenResult res;
     SlotPlan plan;
     pc.gr.force_answer_close = false;  // 预热只要一次完整生成，别额外补思考结束标记
-    int ret = run_core(pc.pp, pc.gr, parser, res, plan);
-    if (ret != RKNN3_SUCCESS) {
-      LOGF("prompt accounting warmup failed ret=%d（预算检查会退回主机计数）", ret);
-      return;
+    return run_core(pc.pp, pc.gr, parser, res, plan);
+  };
+
+  // 三轮：runtime 的默认模板要到第二次生成之后才补上（第一轮 4 个请求都拿到"没有包裹"的样本，
+  // 第二轮第一个请求有时还没生效），多跑一轮让四种组合都拿到规范样本。每个请求只生成 1 token。
+  for (int pass = 0; pass < 3; ++pass) {
+    for (int i = 0; i < 4; ++i) {
+      if (warm_once(order[i][0] == 1, order[i][1] == 1) != RKNN3_SUCCESS) {
+        LOGF("prompt accounting warmup failed（预算检查会退回主机计数）");
+        return;
+      }
     }
   }
+  // 收尾：把工具注册清回"没有工具"这一档。工具/语法/chat template 的改动会让 runtime 重置
+  // session（卡上的 KV 一起没了），槽位层现在会为此主动放弃命中；不收尾的话，第一个
+  // 不带 tools 的真实请求会白付一次整段重算。
+  if (warm_once(g_cfg.default_thinking, false) != RKNN3_SUCCESS) {
+    LOGF("prompt accounting warmup (tools off) failed（会话级设置留在带工具那一档）");
   }
   LOGF("prompt accounting warmed up: pre=%ld/%ld/%ld/%ld post=%ld/%ld/%ld/%ld extra=%ld/%ld/%ld/%ld",
        (long)g_engine.prompt_shape_pre(0).size(), (long)g_engine.prompt_shape_pre(1).size(),
@@ -754,10 +787,41 @@ static void do_metrics_text(ResponseWriter& w) {
 
 static void do_slots(ResponseWriter& w) {
   std::vector<SlotState> snap = g_slots.snapshot();
+  SlotStats st = g_slots.stats();
+  SlotCaps caps = g_slots.caps();
+  SlotPolicy pol = g_slots.policy();
   ordered_json resp;
   resp["object"] = "list";
   resp["kv_enabled"] = g_slots.enabled();
   resp["kv_reuse_probe"] = g_kv_probe;
+  resp["kv_caps"] = {{"tail", caps.tail}, {"swap", caps.swap}, {"rewind", caps.rewind},
+                     {"rewind_after_swap", caps.rewind_after_swap}};
+  resp["kv_policy"] = {{"min_prefix_tokens", pol.min_prefix},
+                       {"rewind", pol.rewind},
+                       {"swap", pol.swap},
+                       {"activity_tau_sec", pol.tau_sec},
+                       {"len_gamma", pol.len_gamma},
+                       {"keep_floor", pol.keep_floor},
+                       {"sim_floor", pol.sim_floor},
+                       {"align_tokens", g_engine.kv_align()}};
+  // 命中率与省下的工作量：hit/req 就是这套分页的真实效果，reused_tokens 是省下的 prefill token
+  resp["stats"] = {{"requests", st.req},
+                   {"hits", st.hit},
+                   {"hits_partial", st.hit_rewind},
+                   {"misses", st.miss},
+                   {"hit_rate", st.req > 0 ? (double)st.hit / (double)st.req : 0.0},
+                   {"reused_tokens", st.reused_tokens},
+                   {"reprefill_tokens", st.reprefill_tokens},
+                   {"images_saved", st.img_saved},
+                   {"images_loaded", st.img_loaded},
+                   {"images_dropped", st.img_dropped},
+                   {"images_wasted", st.img_wasted},
+                   {"swap_attempts", st.swap_attempts},
+                   {"truncate_fail", st.truncate_fail},
+                   {"session_resets", st.session_resets},
+                   {"reuse_retry", st.reuse_retry},
+                   {"save_ms_total", st.save_ms},
+                   {"load_ms_total", st.load_ms}};
   resp["kv_dir"] = g_slots.dir();
   resp["image_bytes_total"] = g_slots.image_bytes();
   ordered_json arr = ordered_json::array();
@@ -776,13 +840,21 @@ static void do_slots(ResponseWriter& w) {
       slot["state"] = s.resident ? (g_m.active.load() > 0 ? "running" : "resident") : (s.saved ? "swapped" : "empty");
       slot["prompt_tokens"] = s.prompt_tokens;
       slot["gen_tokens"] = s.gen_tokens;
+      slot["kv_tokens_last_call"] = s.kv_tokens;  // runtime 单次报告的口径（不是这段 KV 的真实长度）
+      slot["kv_len_tokens"] = s.kv_len;           // 这段 KV 真实缓存的 token 数
+      slot["turns"] = s.turns;
       slot["hits"] = s.hits;
+      slot["hits_partial"] = s.hits_rewind;
+      slot["saved_tokens"] = s.saved_tokens;      // 这段缓存替后来请求省下的 prefill token
+      slot["activity"] = s.act;                   // 衰减后的活跃度（保留权重的时间项）
+      slot["score"] = s.score;                    // 此刻的保留权重；驱逐时按它排序
       slot["last_used"] = s.last_used;
       slot["image_saved"] = s.saved;
       slot["image_bytes"] = s.saved_bytes;
       slot["path"] = s.path;
       slot["save_ms"] = s.save_ms;
       slot["load_ms"] = s.load_ms;
+      slot["rewind_points"] = (int)s.rws.size();
       arr.push_back(slot);
     }
   }
@@ -1363,6 +1435,26 @@ static void do_props(ResponseWriter& w) {
   p["endpoint_metrics"] = true;
   p["is_sleeping"] = false;
   p["kv_slots"] = g_cfg.kv_slots;
+  // KV 槽位：能力位（启动自检得到）+ 保留策略参数。/v1/slots 里有实时的命中计量。
+  {
+    SlotCaps cp = g_slots.caps();
+    SlotPolicy pl = g_slots.policy();
+    p["kv_caps"] = ordered_json{{"tail", cp.tail},
+                                {"swap", cp.swap},
+                                {"rewind", cp.rewind},
+                                {"rewind_after_swap", cp.rewind_after_swap}};
+    p["kv_policy"] = ordered_json{{"min_prefix_tokens", pl.min_prefix},
+                                  {"rewind", pl.rewind},
+                                  {"swap", pl.swap},
+                                  {"activity_tau_sec", pl.tau_sec},
+                                  {"len_gamma", pl.len_gamma},
+                                  {"keep_floor", pl.keep_floor},
+                                  {"sim_floor", pl.sim_floor},
+                                  {"align_tokens", g_engine.kv_align()},
+                                  {"max_image_mb", g_cfg.kv_slot_max_image_mb},
+                                  {"max_total_mb", g_cfg.kv_slot_max_total_mb}};
+    p["kv_reuse_probe"] = g_kv_probe;
+  }
   // 思考段兜底：force_answer_close = 收尾前要不要补思考结束标记；thinking_budget = 默认思考段上限
   p["thinking_guard"] = ordered_json{{"force_answer_close", g_cfg.force_answer_close},
                                      {"thinking_budget", g_cfg.thinking_budget},

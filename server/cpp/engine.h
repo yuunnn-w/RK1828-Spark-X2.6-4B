@@ -180,6 +180,11 @@ public:
   int load_kvcache(const std::string& path);
   // 把卡上的 KV 截断到前 n_tokens 个 token（RKNN3_KVCACHE_KEEP_N_TOKENS）
   int truncate_kvcache(uint32_t n_tokens);
+  // 这次请求会不会改动会话级设置（chat template / 工具 / grammar）。
+  // 实测这类改动会让 runtime 顺手重置 session，卡上的 KV 一起没了：日志里见过
+  // "slot 1 hit: prefix 52878 tokens" 之后 state 报 total=3435 —— 上一段的上下文
+  // 实际上已经被丢掉，而 usage 还按 52878 记账。槽位续接之前必须先问这一句。
+  bool session_state_changes(const GenRequest& req) const;
   int stop_generation();
   int pause_session();
   int resume_session();

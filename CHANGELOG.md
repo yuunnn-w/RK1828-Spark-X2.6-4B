@@ -1,5 +1,117 @@
 # Changelog
 
+## v1.3.0 — 2026-12-02
+
+KV 槽位的命中率与保留策略。起因是现网日志：一段 100 请求的窗口里 `cold start` 100 次、
+`hit` 2 次、`loaded:` 0 次；而那唯一一次 `slot 1 hit: prefix 52878 tokens` 之后 runtime 报的是
+`state: prefill=264 reuse=0 total=3435` —— 上一段的上下文其实已经不在卡上了，模型只看到新送进去的
+264 个 token，而 `usage.prompt_tokens` 还按 53142 在记账。"命中率低"在这里有三层原因叠在一起：
+匹配规则太严、长度记账是错的、以及会话级设置改动会静默重置 KV。逐条对照 llama.cpp 的
+prompt cache（`server-context.cpp`、`server-slot-sched.cpp`、`server-common.cpp` 里的
+`get_common_prefix / find_better / create_checkpoint / cache_idle_slots`），能搬的搬，
+搬不动的写清楚为什么搬不动（`docs/server.md` §3.2）。
+
+### 修复
+
+- **会话级设置改动导致的静默丢上下文**。`set_chat_template` / `set_function_tools` /
+  `set_grammar` 会让 runtime 重置 session，卡上的 KV 一起没了。以前槽位层不知道这件事，
+  照样宣称命中并只送新增那一段 → 模型看到的是缺了前缀的上下文，`usage` 还是全的。
+  现在 `Engine::session_state_changes()` 与 `generate()` 里下发这些设置的判断逐条对应，
+  请求进来先问一句：会改就把当前会话存成镜像、放弃命中、整段重算（`stats.session_resets`）。
+  顺带修掉 `generate()` 末尾那次无条件 `clear_grammar` —— 它本身就是一次会话级改动，
+  会把下一轮的前缀声明打掉。
+- **多轮第三轮起长度与 token 序列接错**。旧代码把 runtime 单次报告的 `n_total_tokens` 当成
+  "这段 KV 的真实长度"（它是本轮口径：实测一段 52878 token 的会话续接后只报 3435），
+  于是 `kv_prefix_tokens` 越算越少、`ids` 拼接错位、`usage.prompt_tokens` 也跟着错。
+  现在按"沿用的前缀 + 本次输入 + 本次生成"累加（`/v1/slots` 里两个口径并列：
+  `kv_len_tokens` 是真实长度，`kv_tokens_last_call` 保留 runtime 的原值）。
+  `tools/protocol_check.py` 的多轮用例现在逐轮核对 `usage.prompt_tokens == /v1/chat/completions/input_tokens`。
+- **等长重放不算命中**：条件写的是 `prompt.size() <= s.prompt.size()` 就跳过，客户端超时原样重试
+  同一个请求必然整段重算。现在记了"重放截断点"（提示词末尾 = 本次输入 ids 的末尾，两边都是权威值）。
+- **必须逐字续到缓存末尾才算命中**：客户端不回放上一轮、或把上一轮改了写，就全冷启动。
+  现在按最长公共前缀算，能截到最近的轮次接缝（见下面"部分复用"）。
+- **一次"匹配上但接不上"会把那个槽整个清空**（状态和镜像都丢），后面本来能命中的请求也没了。
+  现在只清真正不可信的那一个。
+- **`--kv-slot-min-tokens` 把免费复用也挡住了**：卡上本来就有的 KV 复用不需要拷贝，
+  却照样按 1024 token 门槛拒绝（实测 860 token 的两轮会话第二轮不命中）。现在这个门槛只管镜像。
+- **每次冷启动都无条件付一次 save**（实测 0.4–1.1 s/段，长会话 3.7 s），而"换回来还能续接"
+  从来没被验证过；同一个会话重试时存下去的那份一秒钟后就作废。现在三条都收紧：
+  能力要先验证、这段会话要有保留价值、同一会话重算时不存。
+
+### 新增
+
+- **部分复用（把卡上的 KV 截到轮次接缝）**。`RKNN3_KVCACHE_KEEP_N_TOKENS` 以前只在
+  `engine.cpp` 里定义过、从没被调用；现在用它做 llama.cpp 式的"保留公共前缀、丢掉后面那段"。
+  只截在真正的 token 边界上：`compose_spark()` 记出每轮的起点与生成引导的起点（`turn_seams` /
+  `guide_offset`），commit 时用"ids 的 piece 拼接"建一张 `字符 ↔ token` 坐标表（控制标记在
+  `TokenToPiece` 里是空串，所以坐标要先去标记；`Tokenizer::Decode` 会丢标记，不能用它建表），
+  匹配时把公共前缀的位置换算成真实的 token 下标，按网格向下取整，多切掉的那几个 token 用
+  piece 拼回文本一起送回去。
+  **这条路径要靠 runtime 有 KV checkpoint**：实测 1.2.0 默认策略下直接报
+  `load SLIDING_ATTN_CACHE kvcache_checkpoint pos: 1920 failed!`；
+  加 `--kvcache-policy 256 --kv-ckpt-interval 1024`（官方《RKNN3 SDK 开发指南》§4.2.7，
+  只给 Linear/Sliding Attention 模型）之后四类路径全部通过。卡常驻内存没变（4903/5120 MB）。
+- **能力自检改成按语义判**。旧自检看 `n_reuse_tokens > 0`，而这条路径上它恒为 0；
+  而且旧自检把整段提示词原样重送一遍，那正好落在 runtime 自己能匹配的情况上，
+  等于把不能用的判成能用。现在跑四类真实形态的请求（只送新增一轮 / 换出再换回 /
+  截到接缝 / 换入后再截），判据是"答不答得出只有上下文还在才知道的暗号"，
+  得到能力位 `tail / swap / rewind / rewind_after_swap`，没验证过的一律不用
+  （`/props`、`/v1/slots` 里能看到）。连末端续接都不通就整个关掉槽位。
+- **保留权重（驱逐谁）**：`score = 衰减活跃度 × (这段缓存的 token 数 / min_prefix)^γ`。
+  推导写在 `kvslots.cpp` 文件头：留着一段缓存的收益 = 它将来还会被命中的次数 ×
+  每次命中省下的 prefill token 数；时间项用指数衰减计数器（`--kv-slot-activity-tau`，默认 1800 s），
+  长度项 `γ=1`（`--kv-slot-len-weight`）就是"期望省下的 prefill token"——短的先丢，
+  长会话哪怕不太活跃也保住；`γ=0` 退回纯 LRU。槽位数预算按 `score`，镜像字节预算按
+  `score/bytes`（这时长度同时是成本，退化成按活跃度淘汰是对的）。
+  另外抄了 llama.cpp 的两条下限：`f_keep ≥ --kv-slot-keep-floor`（默认 0.25，别把大上下文白白扔了）、
+  `f_sim ≥ --kv-slot-sim-floor`（默认 0.10，省得太少就不折腾）；换入换出的时间按实测单价
+  折算成 token 从收益里扣。
+- **计量**：`/v1/slots` 加 `stats`（`hit_rate`、`reused_tokens/reprefill_tokens`、
+  `images_saved/loaded/dropped/wasted`、`session_resets`、`reuse_retry`、`truncate_fail`）、
+  `kv_caps`、`kv_policy`，每个槽加 `kv_len_tokens/turns/activity/score/saved_tokens`；
+  `/metrics` 加同一份 `kv_cache`；`usage` 在部分命中时给 `kv_partial:1` 与 `kv_reprefill_tokens`。
+- **命中失败不再变成 500**：如果一次复用在任何正文吐出来之前就失败（例如那个位置没有恢复点），
+  自动丢掉这个槽的状态、清 KV、按完整历史重跑一次（`stats.reuse_retry`）。
+- 探针：`tools/cache_probe.py`（按真实客户端会做的事排一串请求，逐条看命中/部分命中，
+  每条都问一个"上下文还在才答得出"的暗号，末尾打服务端 `stats` 和每槽 `score`）；
+  `scripts/probe_ckpt.sh`（KV checkpoint 策略的开关实验）。
+- 配置：`--kv-slot-rewind on|off|auto`、`--kv-slot-swap on|off|auto`、
+  `--kv-slot-activity-tau`、`--kv-slot-len-weight`、`--kv-slot-keep-floor`、`--kv-slot-sim-floor`；
+  `deploy/start.sh` 与 `deploy/rk1828-spark.env.example` 有同名项。
+
+### 实测（同一块卡、同一档位、同一串 12 个请求，`cache_probe.py`）
+
+| 场景 | v1.2.2 现网（默认策略） | v1.3.0 默认策略 | v1.3.0 + `--kvcache-policy 256 --kv-ckpt-interval 1024` |
+|---|---|---|---|
+| A-turn2/turn3 连续多轮（原样回放） | 命中 1847/1881 | 命中 1893/1966 | 命中 1893/1966 |
+| A-retry 原样重试同一个请求 | 冷 3.0 s | 冷（要 `rewind`，默认关） | 部分命中 1024 token，2.4 s |
+| A-branch 同历史换最后一问 | 冷 2.9 s | 冷（同上） | 部分命中 1024 token，2.7 s |
+| A-noanswer 不回放上一轮 | 冷 3.0 s | 冷 | 冷（见"没查清"） |
+| S-turn2 短会话第二轮（116 token，低于 min_prefix） | **冷**（门槛误伤） | 命中 164 | 命中 164 |
+| 命中数 / 请求数（含服务端预热） | 2 / 25 | 3 / 25 | 5 / 25 |
+| 省下的 prefill token | 3728 | 4023 | 6071 |
+| 白付的镜像保存 | 每段 0.4–3.7 s（换回未验证） | `save_ms_total` 515 | 2632（换入换出真在用） |
+
+对照的其它检查（v1.3.0，最终二进制，板端）：`protocol_check --slots on` 29/29 通过
+（含新加的多轮 token 口径核对），`token_count_check` 7/7 `diff=+0`，
+`slot_think_check` 第二轮 `prefix=1602` 且答案正确、不回放 reasoning 的对照仍正确但冷启动，
+`cache_probe` 无失败项。开 checkpoint 策略后冷启动 prefill 慢约 20–25 %（1839 token：
+3.2 s → 3.9 s），换来的是重试/分支不再整段重算；板上的 `/etc/rknn3-llm.env` 已按后者配置，
+不想要就把那两个参数从 `EXTRA_ARGS` 去掉（能力自检会自动把 `rewind` 关掉，其余不受影响）。
+
+### 没查清 / 没做
+
+- `A-noanswer`（把上一轮的回答换成别的文本）在开了 checkpoint 之后仍然是冷启动：
+  截断点与 `ckpt_hi`（只有被整段 prefill 覆盖过的位置有恢复点）这两条规则里有一条把它挡了，
+  日志只打了"没有可用截断点"这一类一次性说明，没定位到具体是哪一条。下一版把逐次拒绝原因打出来再查。
+- 不做 llama.cpp 的 `--cache-reuse` chunk shifting：runtime 没有把 KV 单元搬位置的接口。
+- 不动 `kvcache_policy` 的默认值（不改参数就是 runtime 默认），也不给 checkpoint 池做内存预算：
+  间隔与数量都从参数来（`--kv-ckpt-interval`，`--kv-ckpt-count 0=按 ctx/interval`）。
+  间隔 128 时镜像会从 ~0.1 MB/token 涨到 ~0.5 MB/token（实测 2018 token 写出 977 MB，
+  在 6.1 GB 的 `/run` 上直接 `No space left on device`），生产上不要用小于 1024 的间隔。
+- 开槽位时服务端仍然不裁剪 `content` / `reasoning_content`（让逐字前缀尽量长）。
+  有了部分复用之后这条不再是硬要求，但改它会改变对外输出，留给下一版。
+
 ## v1.2.2 — 2026-11-30
 
 聊天/Agent 客户端上最刺眼的一个失效：开着思考时服务端交回一条 `content` 为空、`finish_reason=stop`
