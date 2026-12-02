@@ -84,27 +84,32 @@ prompt cache（`server-context.cpp`、`server-slot-sched.cpp`、`server-common.c
 | 场景 | v1.2.2 现网（默认策略） | v1.3.0 默认策略 | v1.3.0 + `--kvcache-policy 256 --kv-ckpt-interval 1024` |
 |---|---|---|---|
 | A-turn2/turn3 连续多轮（原样回放） | 命中 1847/1881 | 命中 1893/1966 | 命中 1893/1966 |
-| A-retry 原样重试同一个请求 | 冷 3.0 s | 冷（要 `rewind`，默认关） | 部分命中 1024 token，2.4 s |
-| A-branch 同历史换最后一问 | 冷 2.9 s | 冷（同上） | 部分命中 1024 token，2.7 s |
-| A-noanswer 不回放上一轮 | 冷 3.0 s | 冷 | 冷（见"没查清"） |
+| A-retry 原样重试同一个请求 | 冷 3.0 s | 冷（要 `rewind`，默认关） | 部分命中 1024 token，2.6 s |
+| A-branch 同历史换最后一问 | 冷 2.9 s | 冷（同上） | 部分命中 1024 token，2.6 s |
+| A-noanswer 改写上一轮的回答 | 冷 3.0 s | 冷 | 仍冷（见"没查清"） |
 | S-turn2 短会话第二轮（116 token，低于 min_prefix） | **冷**（门槛误伤） | 命中 164 | 命中 164 |
-| 命中数 / 请求数（含服务端预热） | 2 / 25 | 3 / 25 | 5 / 25 |
+| 命中数 / 请求数（含服务端预热） | 2 / 25 | 3 / 25 | 5 / 26 |
 | 省下的 prefill token | 3728 | 4023 | 6071 |
-| 白付的镜像保存 | 每段 0.4–3.7 s（换回未验证） | `save_ms_total` 515 | 2632（换入换出真在用） |
+| 白付的镜像保存 | 每段 0.4–3.7 s（换回未验证） | 515 ms / 1 段 | 2519 ms / 2 段（只在真要换回时存） |
 
-对照的其它检查（v1.3.0，最终二进制，板端）：`protocol_check --slots on` 29/29 通过
-（含新加的多轮 token 口径核对），`token_count_check` 7/7 `diff=+0`，
-`slot_think_check` 第二轮 `prefix=1602` 且答案正确、不回放 reasoning 的对照仍正确但冷启动，
-`cache_probe` 无失败项。开 checkpoint 策略后冷启动 prefill 慢约 20–25 %（1839 token：
-3.2 s → 3.9 s），换来的是重试/分支不再整段重算；板上的 `/etc/rknn3-llm.env` 已按后者配置，
+对照的其它检查（最终二进制 + checkpoint 配置，板端）：`protocol_check --slots on` 29/29（含新
+加的多轮 token 口径核对）、`token_count_check` 7/7 `diff=+0`、`slot_think_check` 第二轮
+`prefix=1602` 且答案正确、`agent_check --thinking on` OK；`cache_probe` 只剩"改写上一轮"和
+"多会话挤占后回到最长那段"两条未命中（见下）。时间列只作量级参考：同一批冷启动请求跨轮次
+有 ±10 % 抖动（未归因），跨配置比较只看命中数与省下的 token 数。开 checkpoint 后冷启动
+prefill 慢约 10 %（1839 token：3.2 s → 3.4–3.6 s），换来的是重试/分支不再整段重算。
+板上的 `/etc/rknn3-llm.env` 已按带 checkpoint 的配置；不想要就把那两个参数从 `EXTRA_ARGS`
+去掉（自检会自动关掉 `rewind`，其余路径不受影响；原配置备份在 `/etc/rknn3-llm.env.bak-v1.2.2`）。
 不想要就把那两个参数从 `EXTRA_ARGS` 去掉（能力自检会自动把 `rewind` 关掉，其余不受影响）。
 
 ### 没查清 / 没做
 
-- `A-noanswer`（把上一轮的回答换成别的文本）在开了 checkpoint 之后仍然是冷启动：
-  截断点与 `ckpt_hi`（只有被整段 prefill 覆盖过的位置有恢复点）这两条规则里有一条把它挡了，
-  日志只打了"没有可用截断点"这一类一次性说明，没定位到具体是哪一条。下一版把逐次拒绝原因打出来再查。
-- 不做 llama.cpp 的 `--cache-reuse` chunk shifting：runtime 没有把 KV 单元搬位置的接口。
+- `A-noanswer`（把上一轮的回答换成别的文本）与"多会话挤占之后再回到最长那段"仍然冷启动。
+  两条规则里有一条把它挡了：`ckpt_hi`（只有被整段 prefill 覆盖过的位置才有恢复点）与
+  "接缝必须正好落在 token 边界上"。现在这类拒绝每次都会打一行原因（60 秒内不重复），
+  下一轮拿真实日志再定位。
+- 修这一版时改过一个真错：多切掉的那一段原来用 piece 拼回去重送，而 piece 里没有轮次标记，
+  模型会把几轮话接成一坨（实测原样重试时答成了上一轮的"OK"）。现在按原文坐标取那一段。
 - 不动 `kvcache_policy` 的默认值（不改参数就是 runtime 默认），也不给 checkpoint 池做内存预算：
   间隔与数量都从参数来（`--kv-ckpt-interval`，`--kv-ckpt-count 0=按 ctx/interval`）。
   间隔 128 时镜像会从 ~0.1 MB/token 涨到 ~0.5 MB/token（实测 2018 token 写出 977 MB，

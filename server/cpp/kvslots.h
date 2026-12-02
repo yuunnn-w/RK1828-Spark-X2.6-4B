@@ -197,6 +197,10 @@ class KvSlots {
   // 必须正好落在 token 边界上，否则返回 -1
   long tok_for_char(const SlotState& s, const std::string& text, long ch) const;
 
+  // piece 坐标 <-> 原文坐标 的两个方向
+  long plain_for_tok(const SlotState& s, long tok) const;
+  long raw_for_plain(const SlotState& s, const std::string& text, long plain) const;
+
   // 记下一轮可以截断的接缝（轮次起点、生成引导起点、整段提示词末尾）
   void build_rewind_points(SlotState& s, const PromptParts& pp);
 

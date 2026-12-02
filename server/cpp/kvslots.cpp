@@ -550,9 +550,16 @@ SlotPlan KvSlots::acquire(Engine& eng, const std::string& prompt_text, const Gen
     } else {
       continue;
     }
-    // 要送的文本 = 因为网格对齐多切掉的那几个 token 的原文（用 piece 拼回来）+ 新提示词从接缝往后的全部
+    // 要送的文本 = 因为网格对齐多切掉的那一段 + 新提示词从接缝往后的全部。
+    // 前一段必须按原文取（带轮次标记）：piece 拼接会把 <｜end▁of▁sentence｜> 这类标记丢掉，
+    // 用它们重送会把几轮话接成一坨，模型就会答错（实测重试同一个请求时答成了上一轮的"OK"）。
     if (!c.exact && c.tok < c.seam_tok) {
-      c.send = pieces_of(eng, s.ids, (size_t)c.tok, (size_t)c.seam_tok);
+      long pl = plain_for_tok(s, c.tok);
+      long raw_gap = pl < 0 ? -1 : raw_for_plain(s, s.prompt_text, pl);
+      if (raw_gap < 0 || raw_gap > c.ch) {
+        continue;  // 换不回原文坐标，这次不接
+      }
+      c.send = prompt_text.substr((size_t)raw_gap, (size_t)(c.ch - raw_gap));
     }
     c.send += prompt_text.substr((size_t)c.ch);
     if (c.send.empty()) {
@@ -846,6 +853,35 @@ long KvSlots::tok_for_char(const SlotState& s, const std::string& text, long ch)
     return -1;  // 落在某个 token 中间：不截
   }
   return (long)i + 1;  // 保留 ids[0..i]
+}
+
+// token 下标 -> piece 坐标（= 去掉标记之后的文本坐标）
+long KvSlots::plain_for_tok(const SlotState& s, long tok) const {
+  if (!s.map_ok || tok <= 0 || (size_t)tok > s.char_at.size()) {
+    return -1;
+  }
+  return (long)s.char_at[(size_t)(tok - 1)] - s.text_at;
+}
+
+// piece 坐标换回原文坐标（带标记）。strip_markers 对原文位置单调不减，所以二分即可；
+// 落在一段标记中间时返回标记开始之前的那个位置 —— 从那里起重送会把标记一起带回去。
+long KvSlots::raw_for_plain(const SlotState& s, const std::string& text, long plain) const {
+  if (!s.map_ok || plain < 0 || text.empty()) {
+    return -1;
+  }
+  long lo = 0, hi = (long)text.size();
+  while (lo < hi) {
+    long mid = (lo + hi) / 2;
+    if ((long)strip_markers(text, (size_t)mid).size() < plain) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  if ((long)strip_markers(text, (size_t)lo).size() != plain) {
+    return -1;  // 这段文本里没有对应的位置
+  }
+  return lo;
 }
 
 // 记下一轮可以截断的位置：各轮接缝与生成引导的起点（来自 compose_spark 的字符坐标，

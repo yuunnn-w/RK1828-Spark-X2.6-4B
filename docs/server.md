@@ -242,7 +242,7 @@ runtime 自己能匹配的情况上，于是把不能用的判成能用。没通
 `tail=1 swap=1 rewind=1 rewind_after_swap=1`，卡常驻内存没变（4903/5120 MB）。
 两条实测代价要知道：
 
-- 冷启动 prefill 慢约 20–25 %（1839 token：3.2 s → 3.9 s）。
+- 冷启动 prefill 慢约 10 %（1839 token：3.2 s → 3.4–3.6 s；同一批请求跨轮次还有 ±10 % 抖动，未归因）。
 - 镜像会把 checkpoint 池一起写进去。**不要用小于 1024 的间隔**：间隔 128（数量自动到 576）时
   2018 token 的镜像是 977 MB，在 6.1 GB 的 `/run` 上直接 `No space left on device`；
   间隔 1024（数量 72）时 2505 token 的镜像是 258 MB，和不开差不多。
@@ -289,21 +289,26 @@ score_i = a_i × (L_i / L_ref)^γ
 |---|---|---|---|
 | 连续多轮（客户端原样回放上一轮） | 命中 | 命中 | 命中 |
 | 短会话第二轮（116 token，低于 `min_prefix`） | **冷** | 命中 164 | 命中 164 |
-| 原样重试同一个请求 | 冷 3.0 s | 冷（`rewind` 未开） | 部分命中 1024 token，2.4 s |
-| 同一历史、换一个问法（分支） | 冷 2.9 s | 冷 | 部分命中 1024 token，2.7 s |
-| 不回放上一轮 / 把它改写 | 冷 3.0 s | 冷 | 仍冷，见 §6 |
-| 会话命中数（含服务端预热，`/v1/slots` 的 `stats`） | 2 / 25 | 3 / 25 | 5 / 25 |
+| 原样重试同一个请求 | 冷 3.0 s | 冷（`rewind` 未开） | 部分命中 1024 token，2.6 s |
+| 同一历史、换一个问法（分支） | 冷 2.9 s | 冷 | 部分命中 1024 token，2.6 s |
+| 改写上一轮的回答（不带思考回放） | 冷 3.0 s | 冷 | 仍冷，见下 |
+| 会话命中数（含服务端预热，`/v1/slots` 的 `stats`） | 2 / 25 | 3 / 25 | 5 / 26 |
 | 省下的 prefill token | 3728 | 4023 | 6071 |
-| 镜像保存 | 每次冷启动无条件付 0.4–3.7 s | 515 ms（只在该存时存） | 2632 ms（换入换出真在用） |
+| 镜像保存 | 每次冷启动无条件付 0.4–3.7 s | 515 ms / 1 段 | 2519 ms / 2 段（只在真要换回时存） |
 
-同一份二进制在板端跑过：`protocol_check --slots on` 29/29（含新加的多轮 token 口径核对）、
-`token_count_check` 7/7 `diff=+0`、`slot_think_check` 第二轮 `prefix=1602` 且答案正确、
-`cache_probe` 无失败项。
+同一份二进制（带 checkpoint）在板端跑过：`protocol_check --slots on` 29/29（含新加的多轮 token
+口径核对）、`token_count_check` 7/7 `diff=+0`、`slot_think_check` 第二轮 `prefix=1602` 且答案正确、
+`agent_check --thinking on` OK；`cache_probe` 只剩"改写上一轮"与"多会话挤占后回到最长那段"两条
+未命中。时间列只作量级参考：同一批冷启动请求跨轮次有 ±10 % 抖动（未归因），跨配置比较只看
+命中数与省下的 token 数。
 
 几条仍然成立的约束：
 
 - 每轮重设 chat template / 工具 / grammar 会清空 KV。服务只在内容变化时下发这些设置，
-  并且现在会因此主动放弃命中（`session_resets`）。
+  并且现在会因此主动放弃命中（`session_resets`）。
+- 两条已知的未命中还在查：把上一轮的回答改写、以及多会话挤占之后再回到最长那段。挡它们的
+  要么是 `ckpt_hi`（只有被整段 prefill 覆盖过的位置才有恢复点），要么是"接缝必须正好落在真实
+  token 边界上"这条硬规则；这类拒绝每次都会打一行原因（60 秒内不重复），下一轮拿真实日志定位。
 - 镜像目录要放在内存盘（`/run/rk1828-kv`，tmpfs，掉电即失）。放磁盘保存/加载会慢一个数量级。
 - 单实例串行生成：槽位解决的是"切换会话时重复 prefill"，不是并行推理。
 - 开槽位时服务端不裁剪 `content` / `reasoning_content`（让逐字前缀尽量长）。
@@ -696,7 +701,7 @@ journalctl -u rk1828-spark -f
 | `KV_SLOTS / KV_SLOT_DIR` | `4 / /run/rk1828-kv` | 4 个内存镜像；64K×4 约 9.6 GB，tmpfs 给 11G |
 | `KV_SLOT_TMPFS_SIZE` | `11G` | `start.sh` 负责挂载；失败退回磁盘 |
 | `KV_SLOT_MAX_IMAGE_MB / TOTAL_MB` | `2560 / 10240` | 单槽与总量上限，超了按 `score/字节` 丢镜像 |
-| `--kvcache-policy 256 --kv-ckpt-start 0 --kv-ckpt-interval 1024`（写在 `EXTRA_ARGS`） | 开 | 让"截到轮次接缝"的部分复用有恢复点：重试与分支不再整段重算（§3.2 有实测表）。代价是冷启动 prefill 慢约 20–25 %；去掉这两项则自检会自动关掉 `rewind`，其余路径不受影响 |
+| `--kvcache-policy 256 --kv-ckpt-start 0 --kv-ckpt-interval 1024`（写在 `EXTRA_ARGS`） | 开 | 让"截到轮次接缝"的部分复用有恢复点：重试与分支不再整段重算（§3.2 有实测表）。代价是冷启动 prefill 慢约 10 %；去掉这两项则自检会自动关掉 `rewind`，其余路径不受影响 |
 | `KV_SLOT_REWIND / KV_SLOT_SWAP` | `auto` | 由启动自检决定；填 `off` 手工关掉对应路径。间隔不要小于 1024：128 时镜像会涨到约 0.5 MB/token |
 | `KV_SLOT_ACTIVITY_TAU / LEN_WEIGHT / KEEP_FLOOR / SIM_FLOOR` | `1800 / 1.0 / 0.25 / 0.10` | 保留权重（丢谁）：衰减活跃度 × 长度权重。`LEN_WEIGHT=0` 就是纯 LRU |
 | 熔断 | 默认三层（周期 / n-gram / 长块） | 392 题评测真实复读 0 条，14 次熔断全部是真复读；误伤时按 §4 调 |
